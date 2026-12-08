@@ -1,0 +1,6 @@
+ARG BASE_IMAGE=solo-lite-verifier:20261126-v3
+FROM ${BASE_IMAGE}
+ADD --checksum=sha256:751817724af91cb95df566a21a154f9a7dcdd938e700e5cb9a5a47eb19752ea2 \
+    https://deb.debian.org/debian/pool/main/s/strace/strace_6.1-0.1_arm64.deb /tmp/strace.deb
+RUN dpkg -i /tmp/strace.deb && rm /tmp/strace.deb
+ENTRYPOINT ["python3", "-B"]
