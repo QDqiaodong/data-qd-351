@@ -58,3 +58,39 @@ journal only adds the `seq` contract:
 python3 -B gateway.py profile.json --journal ./journal
 ```
 
+## Station checks and cancellation
+
+The operator can occupy one physical station with a check and cancel it
+while it is still running, without closing the HTTP connection that issued it.
+A check id and key use the probe key pattern; the id is retained per process.
+
+- `PUT /checks/<id>?key=k` starts a check and returns `202`. `key` is required
+  and may appear exactly once. Re-submitting the same id and key returns
+  `200` with the current state; the same id with another key returns
+  `409 check_conflict`. A new id while the station is busy returns
+  `409 station_busy` and does not retain the id. Without a sampler the
+  request returns `409 sampler_required`; at most 64 received ids are kept and
+  a new one beyond that returns `507`. Malformed parameters return `400`.
+- `GET /checks/<id>` returns `200 {"state":...}` where state is `running`,
+  `releasing`, `cancelled`, `done` or `failed`. Only `done` also carries
+  `sample`. An unknown id returns `404`, with the code in the JSON `error`
+  field.
+- `DELETE /checks/<id>` accepts cancellation of a `running` check and returns
+  `202` with state `releasing` without waiting for the sampler. Repeating it
+  while `releasing` returns `202`, an already `cancelled` check returns `200`,
+  any other terminal state returns `409`, and an unknown id returns `404`.
+- A check uses the entry revision's sampler. The gateway sends
+  `{"op":"check","id":...,"key":...,"lease":false}` and holds the station. On
+  cancellation it sends `{"op":"stop","id":...,"check_id":...}` on the same
+  established sampler connection and waits for the reply carrying
+  `released:true`. Only that release proof moves the check to `cancelled`
+  and admits the next check; a timeout or connection error alone does not.
+  A sample arriving after cancellation is dropped.
+- A check that completes normally becomes `done` with the real sample and
+  frees the station. A failure known before the request left the gateway
+  becomes `failed` and frees the station; a failure after it was sent leaves
+  the check `releasing` until a release proof arrives. Ordinary probes keep
+  using the established sampler connection throughout, and at most two TCP
+  connections to a sampler are open while one check and up to two ordinary
+  probes are in flight.
+

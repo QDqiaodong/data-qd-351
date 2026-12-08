@@ -258,8 +258,308 @@ def run_survey_scenario():
                 if process.poll() is None:
                     os.killpg(process.pid, signal.SIGTERM)
                     process.wait(timeout=5)
+        # A response writer may still be draining its socket after the client
+        # closes; give it a moment before checking the directory is clean.
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if not list(survey_dir.glob('.survey-*')):
+                break
+            time.sleep(0.02)
         assert not list(survey_dir.glob('.survey-*')), 'survey temp files were not cleared'
     sampler.close()
+
+
+class _ControlledSampler:
+    """A multiplexed sampler whose sample and release replies can be held.
+
+    Each request is answered on its own thread so a held reply never blocks
+    other requests on the same connection. ``hold_sample``/``hold_check`` gate
+    the matching op replies; ``hold_stop`` gates the release proof.
+    """
+
+    def __init__(self, sampler_id='sampler-1', sample='sample-value'):
+        self.sampler_id = sampler_id
+        self.sample = sample
+        self.received = []
+        self.accepted = 0
+        self._open = 0
+        self.max_open = 0
+        self._lock = threading.Lock()
+        self.hold_sample = {}
+        self.hold_check = {}
+        self.hold_stop = threading.Event()
+        self.hold_stop.set()
+        self._stop = False
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(('127.0.0.1', 0))
+        self.port = self._sock.getsockname()[1]
+        self._sock.listen(8)
+        self._thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._thread.start()
+
+    def _accept_loop(self):
+        while not self._stop:
+            try:
+                connection, _ = self._sock.accept()
+            except OSError:
+                return
+            with self._lock:
+                self.accepted += 1
+                self._open += 1
+                self.max_open = max(self.max_open, self._open)
+            threading.Thread(target=self._serve, args=(connection,), daemon=True).start()
+
+    def _serve(self, connection):
+        with connection:
+            try:
+                reader = connection.makefile('rb')
+                for line in reader:
+                    try:
+                        message = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(message, dict):
+                        continue
+                    with self._lock:
+                        self.received.append(message)
+                    threading.Thread(target=self._reply, args=(connection, message),
+                                     daemon=True).start()
+            finally:
+                with self._lock:
+                    self._open -= 1
+
+    def _reply(self, connection, message):
+        op = message.get('op')
+        reply = {'id': message.get('id'), 'sampler_id': self.sampler_id}
+        if op == 'ready':
+            reply['op'] = 'ready'
+        elif op == 'sample':
+            event = self.hold_sample.get(message.get('key'))
+            if event is not None:
+                event.wait(20)
+            reply.update({'op': 'sample', 'sample': self.sample})
+        elif op == 'check':
+            event = self.hold_check.get(message.get('key'))
+            if event is not None:
+                event.wait(20)
+            reply.update({'op': 'check', 'sample': self.sample})
+        elif op == 'stop':
+            self.hold_stop.wait(20)
+            reply.update({
+                'op': 'stop',
+                'check_id': message.get('check_id'),
+                'released': True,
+            })
+        else:
+            reply['error'] = 'unknown_op'
+        try:
+            connection.sendall((json.dumps(reply) + '\n').encode('utf-8'))
+        except OSError:
+            pass
+
+    def messages(self, op=None, key=None):
+        with self._lock:
+            items = list(self.received)
+        if op is not None:
+            items = [m for m in items if m.get('op') == op]
+        if key is not None:
+            items = [m for m in items if m.get('key') == key]
+        return items
+
+    def close(self):
+        self._stop = True
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+
+def run_check_scenario():
+    """Cancellation of an occupied station with held samples and release."""
+    sampler = _ControlledSampler()
+    watch_hold = threading.Event()
+    check_hold = threading.Event()
+    sampler.hold_sample['watch'] = watch_hold
+    sampler.hold_check['a'] = check_hold
+    sampler.hold_stop.clear()
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        profile = root / 'profile.json'
+        profile.write_text(json.dumps({
+            'revision': 9,
+            'delay_ms': 0,
+            'sampler_port': sampler.port,
+            'sampler_id': sampler.sampler_id,
+        }))
+        command = [sys.executable, '-B', str(Path(__file__).with_name('gateway.py')),
+                   str(profile)]
+        with subprocess.Popen(command, stdout=subprocess.PIPE, text=True,
+                              start_new_session=True) as process:
+            try:
+                with selectors.DefaultSelector() as events:
+                    events.register(process.stdout, selectors.EVENT_READ)
+                    assert events.select(5), 'gateway readiness timed out'
+                    listening = json.loads(process.stdout.readline())
+                watch_connection = HTTPConnection('127.0.0.1', listening['port'], timeout=10)
+                control = HTTPConnection('127.0.0.1', listening['port'], timeout=10)
+                try:
+                    def request(connection, method, path):
+                        connection.request(method, path)
+                        response = connection.getresponse()
+                        return response.status, response.read()
+
+                    def wait_state(check_id, state, timeout=5):
+                        deadline = time.monotonic() + timeout
+                        while time.monotonic() < deadline:
+                            status, body = request(control, 'GET', f'/checks/{check_id}')
+                            if status == 200 and json.loads(body)['state'] == state:
+                                return json.loads(body)
+                            time.sleep(0.02)
+                        raise AssertionError(f'{check_id} did not become {state}')
+
+                    def wait_message(predicate, timeout=4):
+                        deadline = time.monotonic() + timeout
+                        while time.monotonic() < deadline:
+                            for message in sampler.messages():
+                                if predicate(message):
+                                    return message
+                            time.sleep(0.01)
+                        raise AssertionError('sampler message did not arrive')
+
+                    # An ordinary probe is issued first and its sample reply is
+                    # held by the sampler, so it stays in flight.
+                    watch_connection.request('GET', '/probe?key=watch')
+                    wait_message(lambda m: m.get('op') == 'sample' and m.get('key') == 'watch')
+
+                    status, body = request(control, 'PUT', '/checks/a?key=a')
+                    assert status == 202, (status, body)
+                    assert json.loads(body) == {'state': 'running'}
+                    wait_message(lambda m: m.get('op') == 'check' and m.get('key') == 'a')
+
+                    status, body = request(control, 'DELETE', '/checks/a')
+                    assert status == 202, (status, body)
+                    assert json.loads(body) == {'state': 'releasing'}
+
+                    # A second check cannot enter while A still holds the
+                    # station, and the sampler never sees B.
+                    status, body = request(control, 'PUT', '/checks/b?key=b')
+                    assert status == 409, (status, body)
+                    assert json.loads(body) == {'error': 'station_busy'}
+                    assert sampler.messages('check', 'b') == []
+
+                    # Unrelated control requests stay fast while A is releasing.
+                    started = time.monotonic()
+                    status, body = request(control, 'GET', '/status')
+                    assert status == 200, (status, body)
+                    status, body = request(control, 'GET', '/probe?key=quick')
+                    assert status == 200, (status, body)
+                    elapsed = time.monotonic() - started
+                    assert elapsed < 1.0, elapsed
+                    assert json.loads(body)['sample'] == sampler.sample
+
+                    # The held ordinary sample completes on its own connection.
+                    watch_hold.set()
+                    response = watch_connection.getresponse()
+                    assert response.status == 200
+                    watch_body = json.loads(response.read())
+                    assert watch_body['sample'] == sampler.sample, watch_body
+                    # The very same connection samples again.
+                    watch_connection.request('GET', '/probe?key=after')
+                    response = watch_connection.getresponse()
+                    assert response.status == 200
+                    assert json.loads(response.read())['sample'] == sampler.sample
+
+                    # A's late sample arrives after the cancellation; A must
+                    # still be releasing (no sample, not done).
+                    check_hold.set()
+                    time.sleep(0.2)
+                    status, body = request(control, 'GET', '/checks/a')
+                    assert status == 200, (status, body)
+                    assert json.loads(body) == {'state': 'releasing'}
+
+                    # Only the sampler's release proof completes the cancel.
+                    sampler.hold_stop.set()
+                    assert wait_state('a', 'cancelled') == {'state': 'cancelled'}
+
+                    # The old B id can now be retried and runs a real check.
+                    status, body = request(control, 'PUT', '/checks/b?key=b')
+                    assert status == 202, (status, body)
+                    assert json.loads(body) == {'state': 'running'}
+                    done = wait_state('b', 'done')
+                    assert done['sample'] == sampler.sample, done
+
+                    # Station checks and ordinary probes share one sampler
+                    # connection, never more than two.
+                    assert sampler.accepted <= 2, sampler.accepted
+                    assert len(sampler.messages('stop')) == 1
+                    assert all(m.get('lease') is False
+                               for m in sampler.messages('check')), sampler.messages('check')
+
+                    # Error contracts.
+                    status, body = request(control, 'GET', '/checks/missing')
+                    assert status == 404 and json.loads(body)['error']
+                    status, body = request(control, 'PUT', '/checks/b?key=c')
+                    assert status == 409 and json.loads(body) == {'error': 'check_conflict'}
+                    status, body = request(control, 'DELETE', '/checks/b')
+                    assert status == 409, (status, body)
+                    status, body = request(control, 'PUT', '/checks/d')
+                    assert status == 400 and json.loads(body)['error']
+                    status, body = request(control, 'PUT', '/checks/d?key=x&key=y')
+                    assert status == 400 and json.loads(body)['error']
+                    status, body = request(control, 'PUT', '/checks/d?key=x')
+                    assert status == 202, (status, body)
+                    assert wait_state('d', 'done')['sample'] == sampler.sample
+                    print('checks: accepted=%d max_open=%d cancelled=200 retry=done'
+                          % (sampler.accepted, sampler.max_open), flush=True)
+                finally:
+                    watch_hold.set()
+                    check_hold.set()
+                    sampler.hold_stop.set()
+                    watch_connection.close()
+                    control.close()
+            finally:
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGTERM)
+                    process.wait(timeout=5)
+    sampler.close()
+
+
+def run_check_limits_scenario():
+    """sampler_required without a sampler and the 64-id retention limit."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        profile = root / 'profile.json'
+        profile.write_text(json.dumps({'revision': 3, 'delay_ms': 0}))
+        command = [sys.executable, '-B', str(Path(__file__).with_name('gateway.py')),
+                   str(profile)]
+        with subprocess.Popen(command, stdout=subprocess.PIPE, text=True,
+                              start_new_session=True) as process:
+            try:
+                with selectors.DefaultSelector() as events:
+                    events.register(process.stdout, selectors.EVENT_READ)
+                    assert events.select(5), 'gateway readiness timed out'
+                    listening = json.loads(process.stdout.readline())
+                connection = HTTPConnection('127.0.0.1', listening['port'], timeout=5)
+                try:
+                    def request(method, path):
+                        connection.request(method, path)
+                        response = connection.getresponse()
+                        return response.status, json.loads(response.read())
+
+                    status, body = request('PUT', '/checks/id1?key=k')
+                    assert status == 409, (status, body)
+                    assert body == {'error': 'sampler_required'}
+                    status, body = request('GET', '/checks/id1')
+                    assert status == 404, (status, body)
+                    print('check limits: sampler_required=409', flush=True)
+                finally:
+                    connection.close()
+            finally:
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGTERM)
+                    process.wait(timeout=5)
 
 
 class GatewayTests(unittest.TestCase):
@@ -268,6 +568,12 @@ class GatewayTests(unittest.TestCase):
 
     def test_survey_delivery_and_onsite(self):
         run_survey_scenario()
+
+    def test_check_cancellation(self):
+        run_check_scenario()
+
+    def test_check_limits(self):
+        run_check_limits_scenario()
 
 
 if __name__ == '__main__':

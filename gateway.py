@@ -319,6 +319,77 @@ class SamplerClient:
             raise SampleFailed('sampler reply has an invalid sample string')
         return sample
 
+    # --------------------------------------------------------------- checks
+    def begin_check(self, key):
+        """Send a check request that occupies the physical station.
+
+        The returned ``(request_id, pending)`` pair lets the caller wait for
+        the check's sample reply (or for a cancellation to be requested)
+        without blocking the shared connection's other users. No deadline is
+        installed: an accepted check keeps the station until the sampler
+        answers or the gateway explicitly releases it. A send failure means
+        the request never reached the sampler and raises
+        :class:`SampleConnectionError`.
+        """
+        request_id = self._new_id('check')
+        pending = self._register(request_id)
+        try:
+            self._send_frame({
+                'op': 'check',
+                'id': request_id,
+                'key': key,
+                'lease': False,
+            })
+        except BaseException:
+            self.abandon(request_id)
+            raise
+        return request_id, pending
+
+    def send_stop(self, check_request_id):
+        """Request release of a lease-false check on this connection.
+
+        The reply is sent by the sampler only once the station is free; it
+        carries the stop request ``id``, the sampler identity and the
+        originating check request id. Returns ``(stop_id, pending)``.
+        """
+        stop_id = self._new_id('stop')
+        pending = self._register(stop_id)
+        try:
+            self._send_frame({
+                'op': 'stop',
+                'id': stop_id,
+                'check_id': check_request_id,
+            })
+        except BaseException:
+            self.abandon(stop_id)
+            raise
+        return stop_id, pending
+
+    @staticmethod
+    def wait_pending(pending, poll_seconds, still_wanted):
+        """Wait for a reply while ``still_wanted()`` remains true.
+
+        Returns ``(True, reply)`` when the reply arrived, ``(False, None)`` when
+        waiting was abandoned because ``still_wanted()`` became false, and
+        re-raises the connection error recorded by the reader. ``poll_seconds``
+        bounds the reaction time to an abandoned request without imposing a
+        sample deadline.
+        """
+        while True:
+            if pending.event.wait(poll_seconds):
+                break
+            if not still_wanted():
+                return False, None
+        if pending.error is not None:
+            raise pending.error
+        return True, pending.reply
+
+    def abandon(self, request_id):
+        """Forget a pending request whose caller no longer waits for it."""
+        with self._pending_lock:
+            self._pending.pop(request_id, None)
+        self._note_request_finished()
+
     # ----------------------------------------------------------------- reader
     def _extract_line(self):
         """Return one complete line including its newline, or None for a partial."""
@@ -419,6 +490,269 @@ class SamplerClient:
             sock.close()
         except OSError:
             pass
+
+
+# Single-occupancy station checks (PUT/GET/DELETE /checks/<id>).
+CHECK_ID_LIMIT = 64
+CHECK_POLL_SECONDS = 0.05
+CHECK_RUNNING = 'running'
+CHECK_RELEASING = 'releasing'
+CHECK_CANCELLED = 'cancelled'
+CHECK_DONE = 'done'
+CHECK_FAILED = 'failed'
+
+
+class CheckRecord:
+    """One accepted check id and its lifecycle state."""
+
+    __slots__ = ('check_id', 'key', 'state', 'sample', 'cancelled',
+                 'request_id', 'pending', 'sent_event')
+
+    def __init__(self, check_id, key):
+        self.check_id = check_id
+        self.key = key
+        self.state = CHECK_RUNNING
+        # The real sample, delivered only while the check finishes ``done``.
+        self.sample = None
+        # Set once DELETE has accepted cancellation; a later sample must not
+        # turn the check into ``done``.
+        self.cancelled = False
+        self.request_id = None
+        self.pending = None
+        # Lets PUT answer only after the check request left the gateway (or is
+        # known to have failed before leaving it).
+        self.sent_event = threading.Event()
+
+    def payload(self):
+        if self.state == CHECK_DONE:
+            return {'state': self.state, 'sample': self.sample}
+        return {'state': self.state}
+
+
+class CheckManager:
+    """Tracks the single occupied station and at most 64 received check ids.
+
+    One physical station is shared gateway-wide: a check occupies it from
+    acceptance until the sampler confirms the station is free (``done``,
+    ``failed`` before send, or ``cancelled`` after a release proof). All
+    record state transitions happen under ``_lock`` so a concurrently accepted
+    cancellation can never be overwritten by a late sample.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._records = {}
+        self._active_id = None
+
+    # ------------------------------------------------------------- creation
+    def put(self, check_id, key, entry_state):
+        """Admit a new check or report an existing id's current state."""
+        with self._lock:
+            record = self._records.get(check_id)
+            if record is not None:
+                if record.key != key:
+                    return 409, {'error': 'check_conflict'}
+                return 200, record.payload()
+
+            profile = entry_state.profile
+            if not profile.has_sampler:
+                return 409, {'error': 'sampler_required'}
+            if len(self._records) >= CHECK_ID_LIMIT:
+                return 507, {'error': 'checks_full'}
+            if self._active_id is not None:
+                # A busy station rejects the new id without retaining it.
+                return 409, {'error': 'station_busy'}
+
+            record = CheckRecord(check_id, key)
+            self._records[check_id] = record
+            self._active_id = check_id
+
+        thread = threading.Thread(
+            target=self._run_check, args=(record, entry_state),
+            name=f'check-{check_id}', daemon=True)
+        thread.start()
+        # Answer once the request was sent (or definitively failed pre-send).
+        record.sent_event.wait(SAMPLE_DEADLINE_SECONDS + 1.0)
+        with self._lock:
+            return 202, record.payload()
+
+    def _run_check(self, record, entry_state):
+        try:
+            self._run_check_steps(record, entry_state)
+        except Exception:  # noqa: BLE001 - never leave the station occupied
+            with self._lock:
+                if record.state == CHECK_RUNNING and not record.cancelled:
+                    self._finish_locked(record, CHECK_FAILED)
+        finally:
+            record.sent_event.set()
+
+    def _run_check_steps(self, record, entry_state):
+        profile = entry_state.profile
+        deadline = time.monotonic() + SAMPLE_DEADLINE_SECONDS
+        try:
+            client = entry_state.get_client(deadline)
+        except (SampleFailed, SampleTimeout, OSError):
+            self._settle_unsent(record)
+            return
+
+        with self._lock:
+            if record.cancelled:
+                # DELETE arrived while the connection was being established;
+                # nothing was sent, so cancellation completes directly.
+                self._finish_locked(record, CHECK_CANCELLED)
+                return
+
+        try:
+            request_id, pending = client.begin_check(record.key)
+        except SampleFailed:
+            # The frame could not be written; the request never occupied the
+            # station. A cancellation accepted meanwhile also completes
+            # directly.
+            self._settle_unsent(record)
+            return
+
+        release = False
+        with self._lock:
+            record.request_id = request_id
+            record.pending = pending
+            if record.cancelled:
+                # DELETE arrived while the request was leaving the gateway.
+                # Whether the sampler saw it is unknown, so a release proof
+                # is required.
+                release = True
+        record.sent_event.set()
+
+        if release:
+            self._release(record, client)
+            return
+
+        try:
+            delivered, reply = client.wait_pending(
+                record.pending, CHECK_POLL_SECONDS,
+                lambda: not self._cancel_requested(record))
+        except SampleFailed:
+            # The connection died after the request was sent: remote
+            # occupation is unknown, so the check must stay ``releasing``
+            # until an explicit release proof arrives.
+            self._mark_releasing(record)
+            return
+        if not delivered:
+            self._release(record, client)
+            return
+
+        sample = self._validate_sample(reply, record, client)
+        release = False
+        with self._lock:
+            if record.cancelled:
+                release = True
+            elif record.state == CHECK_RUNNING:
+                if sample is not None:
+                    record.sample = sample
+                    self._finish_locked(record, CHECK_DONE)
+                else:
+                    self._finish_locked(record, CHECK_FAILED)
+        if release:
+            # Cancellation was accepted while the sample was in flight; the
+            # late sample is dropped and an explicit release proof is awaited.
+            self._release(record, client)
+
+    def _settle_unsent(self, record):
+        with self._lock:
+            if record.cancelled:
+                self._finish_locked(record, CHECK_CANCELLED)
+            else:
+                self._finish_locked(record, CHECK_FAILED)
+
+    def _validate_sample(self, reply, record, client):
+        if not isinstance(reply, dict):
+            return None
+        if reply.get('id') != record.request_id:
+            return None
+        if reply.get('sampler_id') != client.sampler_id:
+            return None
+        sample = reply.get('sample')
+        if not isinstance(sample, str) or len(sample) > MAX_SAMPLE_CHARS:
+            return None
+        return sample
+
+    def _cancel_requested(self, record):
+        with self._lock:
+            return record.cancelled
+
+    def _mark_releasing(self, record):
+        with self._lock:
+            if record.state == CHECK_RUNNING:
+                record.state = CHECK_RELEASING
+            # A cancelled check already is ``releasing``.
+
+    def _finish(self, record, state):
+        with self._lock:
+            self._finish_locked(record, state)
+
+    def _finish_locked(self, record, state):
+        record.state = state
+        if self._active_id == record.check_id:
+            self._active_id = None
+
+    # ---------------------------------------------------------- cancellation
+    def delete(self, check_id):
+        """Accept or report cancellation of one check."""
+        with self._lock:
+            record = self._records.get(check_id)
+            if record is None:
+                return 404, {'error': 'check_not_found'}
+            if record.state == CHECK_RUNNING:
+                # Accept immediately; the worker observes the flag and sends
+                # the stop request on the established sampler connection.
+                record.cancelled = True
+                record.state = CHECK_RELEASING
+                return 202, record.payload()
+            if record.state == CHECK_RELEASING or record.cancelled:
+                # Already releasing, or a failed check whose cancellation was
+                # accepted while its stop proof is still pending.
+                return 202, record.payload()
+            if record.state == CHECK_CANCELLED:
+                return 200, record.payload()
+            return 409, {'error': 'check_state', 'state': record.state}
+
+    def _release(self, record, client):
+        """Send the stop request and wait for the sampler's release proof."""
+        try:
+            stop_id, stop_pending = client.send_stop(record.request_id)
+        except SampleFailed:
+            # Without a delivered stop there is no proof; remain releasing.
+            self._drop_pending(record, client)
+            return
+        self._drop_pending(record, client)
+        try:
+            delivered, reply = client.wait_pending(
+                stop_pending, CHECK_POLL_SECONDS, lambda: True)
+        except SampleFailed:
+            # A timeout or connection error is not proof of release.
+            return
+        if delivered and self._valid_release(reply, stop_id, record, client):
+            self._finish(record, CHECK_CANCELLED)
+
+    @staticmethod
+    def _drop_pending(record, client):
+        if record.pending is not None:
+            client.abandon(record.request_id)
+            record.pending = None
+
+    def _valid_release(self, reply, stop_id, record, client):
+        return (isinstance(reply, dict)
+                and reply.get('id') == stop_id
+                and reply.get('sampler_id') == client.sampler_id
+                and reply.get('check_id') == record.request_id
+                and reply.get('released') is True)
+
+    # ----------------------------------------------------------------- reads
+    def get(self, check_id):
+        with self._lock:
+            record = self._records.get(check_id)
+            if record is None:
+                return 404, {'error': 'check_not_found'}
+            return 200, record.payload()
 
 
 class ActiveState:
@@ -1033,6 +1367,7 @@ class Gateway(ThreadingHTTPServer):
         self.profile_path = Path(profile_path)
         initial = parse_profile(read_profile_document(self.profile_path))
         self.state = ActiveState(initial)
+        self.checks = CheckManager()
         self.journal = JournalStore(journal_dir) if journal_dir else None
         self.survey_dir = Path(survey_dir) if survey_dir else None
         if self.survey_dir is not None:
@@ -1395,6 +1730,11 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_snapshot_get(parsed)
             return
 
+        match = re.fullmatch(r'/checks/([^/]+)', path)
+        if match is not None:
+            self._handle_check_get(parsed, urllib.parse.unquote(match.group(1)))
+            return
+
         self.send_error(404)
 
     def _probe_legacy(self, parsed, profile, state):
@@ -1569,9 +1909,58 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._send_json(200, {'items': items})
 
+    # --------------------------------------------------------------- checks
+    @staticmethod
+    def _check_put_query(parsed):
+        """Return the single ``key`` query value or a sentinel.
+
+        The key is mandatory and must appear exactly once; a missing or
+        repeated parameter is an invalid parameter (400).
+        """
+        pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        key_values = [value for name, value in pairs if name == 'key']
+        if len(key_values) != 1:
+            return None
+        key = key_values[0]
+        if not KEY_PATTERN.fullmatch(key):
+            return None
+        return key
+
+    def _handle_check_put(self, parsed, check_id):
+        if not KEY_PATTERN.fullmatch(check_id):
+            self._send_json(400, {'error': 'invalid_check'})
+            return
+        key = self._check_put_query(parsed)
+        if key is None:
+            self._send_json(400, {'error': 'invalid_key'})
+            return
+        # The entry snapshot fixes the sampler used for the whole check.
+        entry_state = self.server.state
+        status, payload = self.server.checks.put(check_id, key, entry_state)
+        self._send_json(status, payload)
+
+    def _handle_check_get(self, parsed, check_id):
+        if not KEY_PATTERN.fullmatch(check_id):
+            self._send_json(400, {'error': 'invalid_check'})
+            return
+        status, payload = self.server.checks.get(check_id)
+        self._send_json(status, payload)
+
+    def _handle_check_delete(self, parsed, check_id):
+        if not KEY_PATTERN.fullmatch(check_id):
+            self._send_json(400, {'error': 'invalid_check'})
+            return
+        status, payload = self.server.checks.delete(check_id)
+        self._send_json(status, payload)
+
     def do_PUT(self):
-        self._drain_request_body()
         parsed = urllib.parse.urlsplit(self.path)
+        check_match = re.fullmatch(r'/checks/([^/]+)', parsed.path)
+        if check_match is not None:
+            self._drain_request_body()
+            self._handle_check_put(parsed, urllib.parse.unquote(check_match.group(1)))
+            return
+        self._drain_request_body()
         journal = self.server.journal
         if journal is None:
             self.send_error(404)
@@ -1598,8 +1987,13 @@ class Handler(BaseHTTPRequestHandler):
             })
 
     def do_DELETE(self):
-        self._drain_request_body()
         parsed = urllib.parse.urlsplit(self.path)
+        check_match = re.fullmatch(r'/checks/([^/]+)', parsed.path)
+        if check_match is not None:
+            self._drain_request_body()
+            self._handle_check_delete(parsed, urllib.parse.unquote(check_match.group(1)))
+            return
+        self._drain_request_body()
         journal = self.server.journal
         if journal is None:
             self.send_error(404)
