@@ -25,6 +25,14 @@ committed-but-unanswered response loss by exiting immediately after the
 durable commit and before the HTTP response. Without ``seq`` (or without
 ``--journal``) the original live probe behavior is unchanged.
 
+With the optional ``--survey-tmp DIR`` startup argument the gateway also
+accepts ``POST /survey``: an offline inspection package (magic ``PSV1``,
+segment count, and per-segment key, gzip length and declared plaintext
+length) is validated in place, its ``ok`` segments are delivered as the
+response body, and at most one ``empty`` key named by ``?onsite=`` is
+re-read from the entry revision's sampler. The package body is streamed to
+a temporary file inside ``DIR`` so the Python heap stays bounded.
+
 Python 3.11, standard library only.
 """
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -35,11 +43,13 @@ from pathlib import Path
 import re
 import signal
 import socket
+import struct
 import tempfile
 import threading
 import time
 import urllib.parse
 import uuid
+import zlib
 
 
 HOST = '127.0.0.1'
@@ -59,6 +69,19 @@ JOURNAL_KEY_LIMIT = 4096
 SNAPSHOT_PAGE_LIMIT = 64
 EXIT_TRIGGER_ENV = 'PROBE_EXIT_AFTER_COMMIT'
 
+# Offline survey package (POST /survey with --survey-tmp DIR).
+SURVEY_MAGIC = b'PSV1'
+SURVEY_MAX_BODY = 20 * 1024 * 1024
+SURVEY_MAX_PLAIN = 20 * 1024 * 1024
+SURVEY_MAX_SEGMENTS = 64
+SURVEY_ONSITE_LIMIT = 16
+SURVEY_MAX_LINE_DIGITS = 32
+SURVEY_FRAME_HEADER = len(SURVEY_MAGIC) + 2
+SURVEY_SEGMENT_FIXED = 1 + 4 + 4
+SURVEY_READ_CHUNK = 64 * 1024
+SURVEY_INFLATE_CHUNK = 64 * 1024
+SURVEY_TEMP_PREFIX = '.survey-'
+
 
 class ProfileError(ValueError):
     """The profile file is missing, too large, or fails validation."""
@@ -74,6 +97,15 @@ class SampleTimeout(Exception):
 
 class SampleConnectionError(SampleFailed):
     """The sampler connection itself failed; a safe re-read may be retried."""
+
+
+class SurveyError(Exception):
+    """A survey package is rejected with the given HTTP status and code."""
+
+    def __init__(self, status, code):
+        super().__init__(code)
+        self.status = status
+        self.code = code
 
 
 def valid_revision(value):
@@ -701,15 +733,311 @@ class JournalStore:
             return True
 
 
+# --------------------------------------------------------------- survey core
+class SurveySegment:
+    """The validation outcome and byte location of one package segment."""
+
+    __slots__ = ('key', 'state', 'bytes', 'start', 'gzip_len', 'plain_len')
+
+    def __init__(self, key, state, bytes_, start, gzip_len, plain_len):
+        self.key = key
+        self.state = state
+        self.bytes = bytes_
+        self.start = start
+        self.gzip_len = gzip_len
+        self.plain_len = plain_len
+
+
+class _LineGrammar:
+    """Streaming validator for ``(1..32 ASCII digits + LF)+`` plaintext.
+
+    State is just the pending digit run of the current (unterminated) line, so
+    validation never retains plaintext.
+    """
+
+    __slots__ = ('digit_run', 'valid')
+
+    def __init__(self):
+        self.digit_run = 0
+        self.valid = True
+
+    def feed(self, chunk):
+        if not self.valid:
+            return
+        pos = 0
+        length = len(chunk)
+        while pos < length:
+            newline = chunk.find(b'\n', pos)
+            if newline < 0:
+                tail = chunk[pos:]
+                if not tail.isdigit():
+                    self.valid = False
+                    return
+                self.digit_run += len(tail)
+                if self.digit_run > SURVEY_MAX_LINE_DIGITS:
+                    self.valid = False
+                return
+            line = chunk[pos:newline]
+            if not line.isdigit():
+                self.valid = False
+                return
+            total = self.digit_run + len(line)
+            if not 1 <= total <= SURVEY_MAX_LINE_DIGITS:
+                self.valid = False
+                return
+            self.digit_run = 0
+            pos = newline + 1
+
+    def finish(self):
+        return self.valid and self.digit_run == 0
+
+
+def _read_field(handle, count):
+    data = handle.read(count)
+    if len(data) != count:
+        raise SurveyError(422, 'survey_frame')
+    return data
+
+
+def _parse_content_length(value):
+    """Return a single decimal Content-Length, or reject the framing.
+
+    Returns the integer value; callers compare it against the size limit.
+    Leading zeroes are tolerated but a value with more significant digits
+    than the limit is reported as over-limit without building a huge int
+    (Python also caps decimal string conversion, so this stays safe).
+    """
+    if value is None:
+        raise SurveyError(400, 'survey_length')
+    if not value or any(char not in '0123456789' for char in value):
+        raise SurveyError(400, 'survey_length')
+    significant = value.lstrip('0')
+    if not significant:
+        return 0
+    limit_digits = len(str(SURVEY_MAX_BODY))
+    if len(significant) > limit_digits:
+        # Certainly larger than the 20 MiB limit; avoid int() on huge strings.
+        return SURVEY_MAX_BODY + 1
+    return int(significant)
+
+
+def survey_query_onsite(query):
+    """Validate the optional ``?onsite=`` preference list.
+
+    ``parse_qsl`` is used so a repeated or empty parameter is visibly invalid
+    (``parse_qs`` would silently collapse duplicates). Returns ``None`` when
+    the parameter is omitted.
+    """
+    pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
+    onsite_values = [value for name, value in pairs if name == 'onsite']
+    if not onsite_values:
+        return None
+    if len(onsite_values) > 1:
+        raise SurveyError(400, 'survey_query')
+    text = onsite_values[0]
+    if not text:
+        raise SurveyError(400, 'survey_query')
+    keys = text.split(',')
+    if len(keys) > SURVEY_ONSITE_LIMIT:
+        raise SurveyError(400, 'survey_query')
+    seen = set()
+    for key in keys:
+        if not KEY_PATTERN.fullmatch(key) or key in seen:
+            raise SurveyError(400, 'survey_query')
+        seen.add(key)
+    return keys
+
+
+def parse_survey_frame(handle):
+    """Parse the outer frame and return ordered segment descriptors.
+
+    Each descriptor is ``(key, gzip_len, declared_plain, data_start)``. The
+    declared lengths must tile the file exactly; anything else is a frame
+    error. No plaintext is decoded here.
+    """
+    file_size = os.fstat(handle.fileno()).st_size
+    handle.seek(0)
+    if _read_field(handle, len(SURVEY_MAGIC)) != SURVEY_MAGIC:
+        raise SurveyError(422, 'survey_frame')
+    count = int.from_bytes(_read_field(handle, 2), 'big')
+    if not 1 <= count <= SURVEY_MAX_SEGMENTS:
+        raise SurveyError(422, 'survey_frame')
+
+    descriptors = []
+    seen = set()
+    position = SURVEY_FRAME_HEADER
+    for _ in range(count):
+        handle.seek(position)
+        key_length = _read_field(handle, 1)[0]
+        if key_length == 0:
+            raise SurveyError(422, 'survey_frame')
+        raw_key = _read_field(handle, key_length)
+        try:
+            key = raw_key.decode('ascii')
+        except UnicodeDecodeError:
+            raise SurveyError(422, 'survey_frame') from None
+        if not KEY_PATTERN.fullmatch(key):
+            raise SurveyError(422, 'survey_frame')
+        if key in seen:
+            raise SurveyError(422, 'survey_frame')
+        seen.add(key)
+        gzip_len = int.from_bytes(_read_field(handle, 4), 'big')
+        declared_plain = int.from_bytes(_read_field(handle, 4), 'big')
+        if gzip_len == 0:
+            raise SurveyError(422, 'survey_frame')
+        if declared_plain > SURVEY_MAX_PLAIN:
+            raise SurveyError(422, 'survey_frame')
+        position += 1 + key_length + 8
+        if position + gzip_len > file_size:
+            # The declared gzip extent runs past the received body.
+            raise SurveyError(422, 'survey_frame')
+        descriptors.append((key, gzip_len, declared_plain, position))
+        position += gzip_len
+
+    if position != file_size:
+        # Unconsumed bytes after the final segment (or file shorter than the
+        # header sizes already covered above).
+        raise SurveyError(422, 'survey_frame')
+    return descriptors
+
+
+def validate_survey_segment(handle, key, gzip_len, declared_plain, start):
+    """Validate one segment without retaining any plaintext.
+
+    Stops early as soon as the segment is known to be ``bad`` (wrong line
+    grammar, overlong output, or a second/trailing gzip member). The caller
+    must not use output from a ``bad`` segment even if a valid prefix decoded.
+    """
+    handle.seek(start)
+    inflater = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    grammar = _LineGrammar()
+    plain_len = 0
+    bad = False
+    eof = False
+    remaining = gzip_len
+    while remaining > 0 and not bad and not eof:
+        chunk = handle.read(min(remaining, SURVEY_READ_CHUNK))
+        if not chunk:
+            bad = True
+            break
+        remaining -= len(chunk)
+        data = chunk
+        while data and not bad and not eof:
+            try:
+                out = inflater.decompress(data, SURVEY_INFLATE_CHUNK)
+            except zlib.error:
+                bad = True
+                break
+            tail = inflater.unconsumed_tail
+            if out:
+                plain_len += len(out)
+                grammar.feed(out)
+                if plain_len > declared_plain or plain_len > SURVEY_MAX_PLAIN:
+                    # Further output can never match the declared length.
+                    bad = True
+                    break
+            if inflater.eof:
+                eof = True
+                if tail or inflater.unused_data:
+                    bad = True
+                break
+            if not out and len(tail) == len(data):
+                # Defensive: no progress and no end-of-member.
+                bad = True
+                break
+            data = tail
+
+    if eof and remaining > 0:
+        # Bytes declared as part of this segment remained after the member end.
+        bad = True
+    if bad or not eof or not grammar.finish() or plain_len != declared_plain:
+        return SurveySegment(key, 'bad', 0, start, gzip_len, 0)
+    if plain_len == 0:
+        return SurveySegment(key, 'empty', 0, start, gzip_len, 0)
+    return SurveySegment(key, 'ok', plain_len, start, gzip_len, plain_len)
+
+
+def classify_survey(handle, descriptors):
+    """Validate every segment; return a key-sorted ``(dict, ok_total)``.
+
+    Raises ``SurveyError(413, 'survey_too_large')`` when the combined
+    plaintext of the ``ok`` segments exceeds the 20 MiB delivery limit.
+    """
+    segments = {}
+    ok_total = 0
+    for key, gzip_len, declared_plain, start in descriptors:
+        segment = validate_survey_segment(handle, key, gzip_len, declared_plain, start)
+        segments[key] = segment
+        if segment.state == 'ok':
+            ok_total += segment.plain_len
+            if ok_total > SURVEY_MAX_PLAIN:
+                raise SurveyError(413, 'survey_too_large')
+    return segments, ok_total
+
+
+def choose_onsite(onsite_keys, segments):
+    """Return the first listed key whose segment was classified ``empty``."""
+    if not onsite_keys:
+        return None
+    for key in onsite_keys:
+        segment = segments.get(key)
+        if segment is not None and segment.state == 'empty':
+            return key
+    return None
+
+
+def write_survey_plaintexts(handle, segments, wfile):
+    """Re-decompress and stream the ``ok`` segments in key order.
+
+    Re-decompression keeps the process heap bounded: the raw package stays in
+    the temporary file and only small chunks live in Python memory.
+    """
+    for segment in segments:
+        if segment.state != 'ok':
+            continue
+        handle.seek(segment.start)
+        inflater = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        remaining = segment.gzip_len
+        written = 0
+        while remaining > 0 and not inflater.eof:
+            chunk = handle.read(min(remaining, SURVEY_READ_CHUNK))
+            if not chunk:
+                raise OSError('survey temporary file was truncated')
+            remaining -= len(chunk)
+            data = chunk
+            while data and not inflater.eof:
+                out = inflater.decompress(data, SURVEY_INFLATE_CHUNK)
+                data = inflater.unconsumed_tail
+                if out:
+                    wfile.write(out)
+                    written += len(out)
+        if written != segment.plain_len:
+            raise OSError('survey plaintext length changed during delivery')
+
+
+def reap_survey_temp_files(directory):
+    """Remove stale survey temporary files left by an earlier process."""
+    for stale in Path(directory).glob(SURVEY_TEMP_PREFIX + '*'):
+        try:
+            stale.unlink()
+        except OSError:
+            pass
+
+
+
 class Gateway(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, profile_path, journal_dir=None):
+    def __init__(self, profile_path, journal_dir=None, survey_dir=None):
         self.profile_path = Path(profile_path)
         initial = parse_profile(read_profile_document(self.profile_path))
         self.state = ActiveState(initial)
         self.journal = JournalStore(journal_dir) if journal_dir else None
+        self.survey_dir = Path(survey_dir) if survey_dir else None
+        if self.survey_dir is not None:
+            self.survey_dir.mkdir(parents=True, exist_ok=True)
+            reap_survey_temp_files(self.survey_dir)
         self._status_lock = threading.Lock()
         self.reload_status = 'ready'
         self.reload_revision = None
@@ -894,6 +1222,149 @@ class Handler(BaseHTTPRequestHandler):
             'sampler_id': profile.sampler_id,
             'sample': sample,
         }
+
+    # --------------------------------------------------------------- survey
+    def do_POST(self):
+        parsed = urllib.parse.urlsplit(self.path)
+        server = self.server
+
+        if parsed.path == '/survey':
+            if server.survey_dir is None:
+                # Without --survey-tmp the original unimplemented-method
+                # behavior is preserved.
+                self._drain_request_body()
+                self.send_error(501)
+                return
+            self._handle_survey_post(parsed)
+            return
+
+        # The gateway has no other POST endpoint; keep the connection sane and
+        # answer with the existing 501 shape.
+        self._drain_request_body()
+        self.send_error(501)
+
+    def _survey_reject(self, status, code):
+        """Reject a whole package without delivering reads or sampling."""
+        self._send_json(status, {'error': code})
+
+    def _read_survey_body(self):
+        """Stream the request body to a temporary file inside ``DIR``.
+
+        Returns ``(handle, temp_path)``. The body is never held in the Python
+        heap; ``Content-Length`` is the only framing and any redundant header
+        is rejected as ``survey_length``.
+        """
+        length_headers = self.headers.get_all('Content-Length')
+        if not length_headers:
+            raise SurveyError(400, 'survey_length')
+        if len(length_headers) > 1:
+            # Duplicate Content-Length is ambiguous framing.
+            raise SurveyError(400, 'survey_length')
+        try:
+            body_length = _parse_content_length(length_headers[0].strip())
+        except SurveyError:
+            raise
+        if body_length > SURVEY_MAX_BODY:
+            # The caller declared more than the limit; do not consume the body.
+            raise SurveyError(413, 'survey_too_large')
+
+        fd, temp_path = tempfile.mkstemp(
+            prefix=SURVEY_TEMP_PREFIX, suffix='.bin', dir=str(self.server.survey_dir))
+        handle = os.fdopen(fd, 'wb')
+        try:
+            written = 0
+            while written < body_length:
+                chunk = self.rfile.read(min(body_length - written, SURVEY_READ_CHUNK))
+                if not chunk:
+                    # A truncated transport body is a frame error, not a
+                    # length error: the header itself was well-formed.
+                    raise SurveyError(422, 'survey_frame')
+                written += len(chunk)
+                handle.write(chunk)
+            handle.close()
+        except BaseException:
+            try:
+                handle.close()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+            raise
+        return temp_path
+
+    def _handle_survey_post(self, parsed):
+        temp_path = None
+        body_consumed = False
+        response_started = False
+        try:
+            onsite_keys = survey_query_onsite(parsed.query)
+            # The entry revision is fixed before the (possibly slow) body read.
+            entry_state = self.server.state
+            entry_profile = entry_state.profile
+            temp_path = self._read_survey_body()
+            body_consumed = True
+            with open(temp_path, 'rb') as handle:
+                descriptors = parse_survey_frame(handle)
+                segments, _ = classify_survey(handle, descriptors)
+
+            onsite_key = choose_onsite(onsite_keys, segments)
+            onsite = None
+            if onsite_key is not None:
+                # Exactly one re-read consumes this opportunity; a failure is
+                # recorded like an ordinary probe result.
+                status, payload = self._sample_onsite(entry_profile, entry_state, onsite_key)
+                onsite = {'key': onsite_key, 'status': status, 'result': payload}
+
+            ordered = [segments[key] for key in sorted(segments)]
+            header = {
+                'segments': [
+                    {'key': segment.key, 'state': segment.state, 'bytes': segment.bytes}
+                    for segment in ordered
+                ],
+                'onsite': onsite,
+            }
+            header_bytes = (json.dumps(header, separators=(',', ':'), ensure_ascii=False)
+                            + '\n').encode('utf-8')
+
+            self.send_response(200)
+            response_started = True
+            self.send_header('Content-Type', 'application/x-ndjson; charset=utf-8')
+            self.send_header('Content-Length', str(
+                len(header_bytes) + sum(s.plain_len for s in ordered if s.state == 'ok')))
+            self.end_headers()
+            if self.command != 'HEAD':
+                self.wfile.write(header_bytes)
+                with open(temp_path, 'rb') as handle:
+                    write_survey_plaintexts(handle, ordered, self.wfile)
+        except SurveyError as error:
+            if not body_consumed:
+                # The request body was not fully read; the connection framing
+                # is now unusable, so do not reuse it.
+                self.close_connection = True
+            if not response_started:
+                self._survey_reject(error.status, error.code)
+        except Exception:  # noqa: BLE001 - never leak a broken survey handler
+            self.close_connection = True
+            if not response_started:
+                self._survey_reject(500, 'survey_failed')
+        finally:
+            if temp_path is not None:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+
+    def _sample_onsite(self, profile, state, key):
+        """One onsite re-read with ordinary probe timing and error shapes."""
+        if not profile.has_sampler:
+            return 409, {
+                'pid': os.getpid(),
+                'revision': profile.revision,
+                'error': 'sampler_required',
+            }
+        return self._sample_once(profile, state, key)
 
     # ------------------------------------------------------------------ GET
     def do_GET(self):
@@ -1172,8 +1643,12 @@ def main():
     parser.add_argument(
         '--journal', default=None, type=Path,
         help='directory for the durable probe journal and incident snapshots')
+    parser.add_argument(
+        '--survey-tmp', default=None, type=Path,
+        help='directory for offline survey package temporary data (enables POST /survey)')
     args = parser.parse_args()
-    with Gateway(args.profile, journal_dir=args.journal) as server:
+    with Gateway(args.profile, journal_dir=args.journal,
+                 survey_dir=args.survey_tmp) as server:
         def on_reload(*_signum):
             server.request_reload()
 
