@@ -13,6 +13,18 @@ blocked key never holds up another completed key. A reload candidate only
 becomes active after its connection completes a ready handshake whose echoed
 ``id`` and ``sampler_id`` match the candidate profile within one second.
 
+With the optional ``--journal DIR`` startup argument the gateway additionally
+persists the latest successful response of every ``key`` (at most 4096 keys)
+and the single ``PUT /snapshots/<id>`` incident view inside ``DIR``. A
+``GET /probe?key=k&seq=n`` request replays the exact stored JSON when ``n``
+equals the committed sequence (without contacting the sampler), rejects
+smaller sequences with ``409 stale_seq``, coalesces concurrent identical
+key+seq attempts, and samples for a larger/new sequence only after the result
+is durably committed. ``PROBE_EXIT_AFTER_COMMIT=key:seq`` reproduces a
+committed-but-unanswered response loss by exiting immediately after the
+durable commit and before the HTTP response. Without ``seq`` (or without
+``--journal``) the original live probe behavior is unchanged.
+
 Python 3.11, standard library only.
 """
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,6 +35,7 @@ from pathlib import Path
 import re
 import signal
 import socket
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -37,6 +50,14 @@ KEY_PATTERN = re.compile(r'^[A-Za-z0-9_-]{1,32}$')
 READY_TIMEOUT_SECONDS = 1.0
 SAMPLE_DEADLINE_SECONDS = 8.0
 DEFAULT_KEY = 'default'
+
+# Durable journal (--journal DIR) limits and wire rules.
+SEQ_MIN = 1
+SEQ_MAX = 2147483647
+SEQ_PATTERN = re.compile(r'^[0-9]+$')
+JOURNAL_KEY_LIMIT = 4096
+SNAPSHOT_PAGE_LIMIT = 64
+EXIT_TRIGGER_ENV = 'PROBE_EXIT_AFTER_COMMIT'
 
 
 class ProfileError(ValueError):
@@ -401,14 +422,294 @@ class ActiveState:
             return self.client
 
 
+def _fsync_directory(directory):
+    """Best-effort fsync of a directory so a rename is durable."""
+    flags = os.O_RDONLY
+    if hasattr(os, 'O_DIRECTORY'):
+        flags |= os.O_DIRECTORY
+    try:
+        fd = os.open(str(directory), flags)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def atomic_write_bytes(path, data):
+    """Write ``data`` to ``path`` atomically with a durable replace.
+
+    The temporary file lives in the same directory so ``os.replace`` is
+    atomic. A leftover ``.tmp-*`` file from a crashed process is reaped at
+    journal startup.
+    """
+    path = Path(path)
+    fd, tmp_name = tempfile.mkstemp(prefix='.tmp-', dir=str(path.parent))
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+        _fsync_directory(path.parent)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+class InFlight:
+    """A coalesced sampling attempt shared by same key+seq requests."""
+
+    __slots__ = ('event', 'status', 'body')
+
+    def __init__(self):
+        self.event = threading.Event()
+        self.status = 0
+        self.body = b''
+
+
+class KeyJournalState:
+    """In-memory view of one key's latest committed record and attempts."""
+
+    __slots__ = ('key', 'seq', 'body', 'inflight')
+
+    def __init__(self, key):
+        self.key = key
+        # Latest successfully committed sequence number, or None.
+        self.seq = None
+        # Exact bytes of the committed 200 response (the key file contents).
+        self.body = None
+        # seq -> InFlight for sampling attempts currently running.
+        self.inflight = {}
+
+
+class JournalStore:
+    """Durable per-key latest responses plus the single incident view.
+
+    Layout inside ``DIR``::
+
+        keys/<key>.json        exact 200 response body of the latest success
+        snapshots/<id>.json    one captured incident view
+
+    Each key has exactly one regular file: repeated overwrites atomically
+    replace it, so storage stays bounded regardless of overwrite count.
+    """
+
+    def __init__(self, directory):
+        self.root = Path(directory)
+        self.keys_dir = self.root / 'keys'
+        self.snapshots_dir = self.root / 'snapshots'
+        self.keys_dir.mkdir(parents=True, exist_ok=True)
+        self.snapshots_dir.mkdir(parents=True, exist_ok=True)
+
+        # Guards _keys, _reserved, _committed_count and every KeyJournalState
+        # field. Critical sections are pure memory work; sampling and disk
+        # IO happen outside this lock.
+        self._lock = threading.Lock()
+        self._keys = {}
+        # Keys whose first (uncommitted) sampling attempt is running.
+        self._reserved = set()
+        self._committed_count = 0
+
+        # Guards the single retained snapshot identity/file replacement.
+        self._snapshot_lock = threading.Lock()
+        self._snapshot_id = None
+
+        self._load()
+
+    # ------------------------------------------------------------- startup
+    def _reap_temp_files(self, directory):
+        for stale in directory.glob('.tmp-*'):
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+
+    def _load(self):
+        self._reap_temp_files(self.keys_dir)
+        self._reap_temp_files(self.snapshots_dir)
+
+        for path in sorted(self.keys_dir.glob('*.json')):
+            key = path.name[:-len('.json')]
+            if not KEY_PATTERN.match(key):
+                continue
+            try:
+                raw = path.read_bytes()
+                document = json.loads(raw.decode('utf-8'))
+                seq = document.get('seq') if isinstance(document, dict) else None
+                if type(seq) is not int or isinstance(seq, bool):
+                    continue
+                if not SEQ_MIN <= seq <= SEQ_MAX:
+                    continue
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                # Leave an unreadable record in place; it simply is not
+                # served as a committed key.
+                continue
+            state = KeyJournalState(key)
+            state.seq = seq
+            state.body = raw
+            self._keys[key] = state
+            self._committed_count += 1
+
+        snapshots = sorted(self.snapshots_dir.glob('*.json'))
+        if snapshots:
+            # The invariant is at most one view; recover its id after restart.
+            self._snapshot_id = snapshots[0].name[:-len('.json')]
+
+    # ------------------------------------------------------------ probe API
+    def admit(self, key, seq):
+        """Decide how a seq-bearing probe request should be handled.
+
+        Returns a tuple ``(kind, payload)`` where kind is one of:
+
+        * ``('replay', body_bytes)``  - equal to the stored seq
+        * ``('stale',)``             - smaller than the stored seq
+        * ``('busy',)``              - another seq for this key is running
+        * ``('full',)``              - 4096 distinct key capacity reached
+        * ``('join', InFlight)``     - join an identical running attempt
+        * ``('lead', InFlight)``     - this caller owns the sampling attempt
+        """
+        with self._lock:
+            state = self._keys.get(key)
+            if state is None:
+                state = KeyJournalState(key)
+                self._keys[key] = state
+
+            if state.seq is not None:
+                if seq == state.seq:
+                    return ('replay', state.body)
+                if seq < state.seq:
+                    return ('stale',)
+
+            flight = state.inflight.get(seq)
+            if flight is not None:
+                return ('join', flight)
+            if state.inflight:
+                # A different sequence for the same key is already sampling.
+                return ('busy',)
+
+            if state.seq is None:
+                distinct = self._committed_count + len(self._reserved)
+                if distinct >= JOURNAL_KEY_LIMIT:
+                    return ('full',)
+                self._reserved.add(key)
+
+            flight = InFlight()
+            state.inflight[seq] = flight
+            return ('lead', flight)
+
+    def persist_key_record(self, key, body):
+        """Durably replace the key's latest record with ``body``."""
+        atomic_write_bytes(self.keys_dir / f'{key}.json', body)
+
+    def finish_attempt(self, key, seq, flight, status, body):
+        """Publish the outcome of a leader attempt and release waiters."""
+        with self._lock:
+            state = self._keys.get(key)
+            if state is not None:
+                state.inflight.pop(seq, None)
+            if status == 200 and state is not None:
+                state.seq = seq
+                state.body = body
+                if key in self._reserved:
+                    self._reserved.discard(key)
+                    self._committed_count += 1
+            else:
+                # Failed attempts never advance the sequence or key count.
+                self._reserved.discard(key)
+            flight.status = status
+            flight.body = body
+            flight.event.set()
+
+    # ---------------------------------------------------------- snapshot API
+    def put_snapshot(self, snapshot_id):
+        """Create the single incident view or keep the existing one.
+
+        Returns ``(outcome, detail)`` with outcome in
+        ``created``/``exists``/``conflict``; detail is the item count for
+        created/exists or the existing snapshot id for conflict.
+        """
+        with self._snapshot_lock:
+            existing_id = self._snapshot_id
+            if existing_id is not None:
+                if existing_id == snapshot_id:
+                    return 'exists', self._snapshot_item_count(snapshot_id)
+                return 'conflict', existing_id
+
+            items = []
+            with self._lock:
+                states = [state for state in self._keys.values()
+                          if state.seq is not None]
+                for state in states:
+                    try:
+                        response = json.loads(state.body.decode('utf-8'))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        continue
+                    if isinstance(response, dict):
+                        items.append(response)
+            items.sort(key=lambda item: str(item.get('key', '')))
+
+            document = {'id': snapshot_id, 'items': items}
+            body = json.dumps(document, separators=(',', ':')).encode('utf-8')
+            atomic_write_bytes(self.snapshots_dir / f'{snapshot_id}.json', body)
+            self._snapshot_id = snapshot_id
+            return 'created', len(items)
+
+    def _snapshot_path(self, snapshot_id):
+        return self.snapshots_dir / f'{snapshot_id}.json'
+
+    def _snapshot_item_count(self, snapshot_id):
+        try:
+            document = json.loads(self._snapshot_path(snapshot_id).read_bytes())
+            return len(document.get('items', []))
+        except (OSError, ValueError, AttributeError):
+            return 0
+
+    def snapshot_page(self, snapshot_id, after):
+        """Return up to 64 stored responses with keys strictly after ``after``.
+
+        Returns ``None`` when the view does not exist.
+        """
+        path = self._snapshot_path(snapshot_id)
+        if not path.is_file():
+            return None
+        try:
+            document = json.loads(path.read_bytes().decode('utf-8'))
+            items = document.get('items', [])
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return None
+        if after is not None:
+            items = [item for item in items
+                     if isinstance(item, dict) and str(item.get('key', '')) > after]
+        return items[:SNAPSHOT_PAGE_LIMIT]
+
+    def delete_snapshot(self, snapshot_id):
+        with self._snapshot_lock:
+            path = self._snapshot_path(snapshot_id)
+            if not path.is_file():
+                return False
+            path.unlink()
+            _fsync_directory(self.snapshots_dir)
+            if self._snapshot_id == snapshot_id:
+                self._snapshot_id = None
+            return True
+
+
 class Gateway(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, profile_path):
+    def __init__(self, profile_path, journal_dir=None):
         self.profile_path = Path(profile_path)
         initial = parse_profile(read_profile_document(self.profile_path))
         self.state = ActiveState(initial)
+        self.journal = JournalStore(journal_dir) if journal_dir else None
         self._status_lock = threading.Lock()
         self.reload_status = 'ready'
         self.reload_revision = None
@@ -486,18 +787,115 @@ class Gateway(ThreadingHTTPServer):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
+    # Response headers and body are written separately; without TCP_NODELAY
+    # Nagle plus the client's delayed ACK adds a ~40ms floor to every local
+    # request, which makes the journal's thousands of sequential overwrites
+    # unnecessarily slow. HTTP semantics are unchanged.
+    disable_nagle_algorithm = True
 
     def log_message(self, *_):
         pass
 
     def _send_json(self, status, payload):
         body = json.dumps(payload, separators=(',', ':')).encode('utf-8')
+        self._send_raw(status, body)
+
+    def _send_raw(self, status, body, content_type='application/json; charset=utf-8'):
+        if isinstance(body, str):
+            body = body.encode('utf-8')
         self.send_response(status)
-        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Content-Type', content_type)
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != 'HEAD':
+            self.wfile.write(body)
 
+    def _send_empty(self, status):
+        self.send_response(status)
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
+    def _send_journal_error(self, status, code, profile=None):
+        payload = {'error': code}
+        if profile is not None:
+            payload['pid'] = os.getpid()
+            payload['revision'] = profile.revision
+        self._send_json(status, payload)
+
+    def _drain_request_body(self):
+        """Consume a request body so keep-alive connections stay in sync."""
+        length_header = self.headers.get('Content-Length')
+        if length_header is None:
+            return
+        try:
+            remaining = int(length_header)
+        except (TypeError, ValueError):
+            return
+        while remaining > 0:
+            chunk = self.rfile.read(min(remaining, 65536))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+
+    def _sample_once(self, profile, state, key):
+        """Run the entry-profile sampling path.
+
+        Returns ``(status, payload)`` using the exact legacy response shapes:
+        the configured local delay first, then the multiplexed sampler with
+        one reconnect retry on a connection failure, and the original
+        502/504 error bodies and deadline.
+        """
+        entry_monotonic = time.monotonic()
+        # delay_ms is the local delay belonging to the entry revision.
+        if profile.delay_ms:
+            time.sleep(profile.delay_ms / 1000.0)
+
+        if not profile.has_sampler:
+            return 200, {
+                'pid': os.getpid(),
+                'revision': profile.revision,
+                'probe': 'ready',
+            }
+
+        deadline = entry_monotonic + SAMPLE_DEADLINE_SECONDS
+        try:
+            client = state.get_client(deadline)
+            try:
+                sample = client.request_sample(key, deadline)
+            except SampleConnectionError:
+                # The key is idempotent on the same sampler; re-read once
+                # on a fresh connection within the probe deadline.
+                client = state.reconnect_client(deadline)
+                sample = client.request_sample(key, deadline)
+        except SampleTimeout:
+            return 504, {
+                'pid': os.getpid(),
+                'revision': profile.revision,
+                'error': 'sample_timeout',
+            }
+        except SampleFailed:
+            return 502, {
+                'pid': os.getpid(),
+                'revision': profile.revision,
+                'error': 'sample_failed',
+            }
+        except Exception:  # noqa: BLE001 - never leak a broken connection
+            return 502, {
+                'pid': os.getpid(),
+                'revision': profile.revision,
+                'error': 'sample_failed',
+            }
+
+        return 200, {
+            'pid': os.getpid(),
+            'revision': profile.revision,
+            'probe': 'ready',
+            'key': key,
+            'sampler_id': profile.sampler_id,
+            'sample': sample,
+        }
+
+    # ------------------------------------------------------------------ GET
     def do_GET(self):
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
@@ -519,83 +917,263 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == '/probe':
-            # The entry snapshot fixes revision and sampler for this probe.
-            state = server.state
-            profile = state.profile
+            self._handle_probe_get(parsed)
+            return
 
-            query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
-            key = query.get('key', [DEFAULT_KEY])[0]
-            if not KEY_PATTERN.match(key):
-                self._send_json(400, {
-                    'pid': os.getpid(),
-                    'revision': profile.revision,
-                    'error': 'invalid_key',
-                })
-                return
-
-            entry_monotonic = time.monotonic()
-            # delay_ms is the local delay belonging to the entry revision.
-            if profile.delay_ms:
-                time.sleep(profile.delay_ms / 1000.0)
-
-            if not profile.has_sampler:
-                self._send_json(200, {
-                    'pid': os.getpid(),
-                    'revision': profile.revision,
-                    'probe': 'ready',
-                })
-                return
-
-            deadline = entry_monotonic + SAMPLE_DEADLINE_SECONDS
-            try:
-                client = state.get_client(deadline)
-                try:
-                    sample = client.request_sample(key, deadline)
-                except SampleConnectionError:
-                    # The key is idempotent on the same sampler; re-read once
-                    # on a fresh connection within the probe deadline.
-                    client = state.reconnect_client(deadline)
-                    sample = client.request_sample(key, deadline)
-            except SampleTimeout:
-                self._send_json(504, {
-                    'pid': os.getpid(),
-                    'revision': profile.revision,
-                    'error': 'sample_timeout',
-                })
-                return
-            except SampleFailed:
-                self._send_json(502, {
-                    'pid': os.getpid(),
-                    'revision': profile.revision,
-                    'error': 'sample_failed',
-                })
-                return
-            except Exception:  # noqa: BLE001 - never leak a broken connection
-                self._send_json(502, {
-                    'pid': os.getpid(),
-                    'revision': profile.revision,
-                    'error': 'sample_failed',
-                })
-                return
-
-            self._send_json(200, {
-                'pid': os.getpid(),
-                'revision': profile.revision,
-                'probe': 'ready',
-                'key': key,
-                'sampler_id': profile.sampler_id,
-                'sample': sample,
-            })
+        if path.startswith('/snapshots/'):
+            self._handle_snapshot_get(parsed)
             return
 
         self.send_error(404)
+
+    def _probe_legacy(self, parsed, profile, state):
+        """The original always-live ``/probe`` behavior (no seq contract)."""
+        query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        key = query.get('key', [DEFAULT_KEY])[0]
+        if not KEY_PATTERN.match(key):
+            self._send_json(400, {
+                'pid': os.getpid(),
+                'revision': profile.revision,
+                'error': 'invalid_key',
+            })
+            return
+        status, payload = self._sample_once(profile, state, key)
+        self._send_json(status, payload)
+
+    def _handle_probe_get(self, parsed):
+        server = self.server
+        # The entry snapshot fixes revision and sampler for this probe.
+        state = server.state
+        profile = state.profile
+
+        # Without --journal, or for a seq-less probe even with the journal,
+        # the original behavior is preserved exactly.
+        query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        if server.journal is None or 'seq' not in query:
+            self._probe_legacy(parsed, profile, state)
+            return
+
+        # Seq mode: key and seq each appear at most once. Parse raw pairs so
+        # duplicated parameters are visible (parse_qs would hide the count).
+        pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        key_values = [value for name, value in pairs if name == 'key']
+        seq_values = [value for name, value in pairs if name == 'seq']
+
+        if len(key_values) > 1 or len(seq_values) > 1:
+            self._send_journal_error(400, 'duplicate_parameter', profile)
+            return
+
+        key = key_values[0] if key_values else DEFAULT_KEY
+        if not KEY_PATTERN.match(key):
+            self._send_json(400, {
+                'pid': os.getpid(),
+                'revision': profile.revision,
+                'error': 'invalid_key',
+            })
+            return
+
+        seq_text = seq_values[0]
+        if not SEQ_PATTERN.match(seq_text):
+            self._send_journal_error(400, 'invalid_seq', profile)
+            return
+        try:
+            seq = int(seq_text)  # also rejects astronomically long digit runs
+        except ValueError:
+            self._send_journal_error(400, 'invalid_seq', profile)
+            return
+        if not SEQ_MIN <= seq <= SEQ_MAX:
+            self._send_journal_error(400, 'invalid_seq', profile)
+            return
+
+        journal = server.journal
+        decision = journal.admit(key, seq)
+        kind = decision[0]
+
+        if kind == 'replay':
+            # Exact stored JSON, including the sample, revision and the
+            # PID observed at the original sampling; never call the sampler.
+            self._send_raw(200, decision[1])
+            return
+
+        if kind == 'stale':
+            self._send_journal_error(409, 'stale_seq', profile)
+            return
+
+        if kind == 'busy':
+            self._send_journal_error(409, 'probe_busy', profile)
+            return
+
+        if kind == 'full':
+            self._send_journal_error(507, 'journal_full', profile)
+            return
+
+        if kind == 'join':
+            flight = decision[1]
+            if not flight.event.wait(SAMPLE_DEADLINE_SECONDS + 5.0):
+                payload = {
+                    'pid': os.getpid(),
+                    'revision': profile.revision,
+                    'error': 'sample_timeout',
+                }
+                self._send_json(504, payload)
+                return
+            # Share the leader's exact response (success or failure).
+            self._send_raw(flight.status, flight.body)
+            return
+
+        # This request is the leader for a new key/seq sampling attempt.
+        flight = decision[1]
+        try:
+            if not profile.has_sampler:
+                status = 409
+                payload = {
+                    'pid': os.getpid(),
+                    'revision': profile.revision,
+                    'error': 'sampler_required',
+                }
+                raw = json.dumps(payload, separators=(',', ':')).encode('utf-8')
+                journal.finish_attempt(key, seq, flight, status, raw)
+                self._send_raw(status, raw)
+                return
+
+            status, payload = self._sample_once(profile, state, key)
+            if status == 200:
+                # The success response keeps every original field and adds seq.
+                payload['seq'] = seq
+                raw = json.dumps(payload, separators=(',', ':')).encode('utf-8')
+                # Durable commit must complete before any 200 is sent.
+                journal.persist_key_record(key, raw)
+                _maybe_exit_after_commit(key, seq)
+            else:
+                raw = json.dumps(payload, separators=(',', ':')).encode('utf-8')
+
+            journal.finish_attempt(key, seq, flight, status, raw)
+            self._send_raw(status, raw)
+        except Exception:  # noqa: BLE001 - disk/unexpected failure must not hang waiters
+            raw = json.dumps({
+                'pid': os.getpid(),
+                'revision': profile.revision,
+                'error': 'journal_error',
+            }, separators=(',', ':')).encode('utf-8')
+            try:
+                journal.finish_attempt(key, seq, flight, 500, raw)
+            except Exception:  # noqa: BLE001
+                flight.status = 500
+                flight.body = raw
+                flight.event.set()
+            self._send_raw(500, raw)
+
+    # ----------------------------------------------------------- snapshots
+    def _snapshot_id_from_path(self, parsed):
+        match = re.fullmatch(r'/snapshots/([^/]+)', parsed.path)
+        if match is None:
+            return None
+        return urllib.parse.unquote(match.group(1))
+
+    def _handle_snapshot_get(self, parsed):
+        journal = self.server.journal
+        if journal is None:
+            self.send_error(404)
+            return
+        snapshot_id = self._snapshot_id_from_path(parsed)
+        if snapshot_id is None or not KEY_PATTERN.match(snapshot_id):
+            self._send_json(400, {'error': 'invalid_snapshot'})
+            return
+
+        query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        after_values = query.get('after')
+        after = None
+        if after_values:
+            after = after_values[0]
+            if not KEY_PATTERN.match(after):
+                self._send_json(400, {'error': 'invalid_after'})
+                return
+
+        items = journal.snapshot_page(snapshot_id, after)
+        if items is None:
+            self._send_json(404, {
+                'error': 'snapshot_not_found',
+                'snapshot': snapshot_id,
+            })
+            return
+        self._send_json(200, {'items': items})
+
+    def do_PUT(self):
+        self._drain_request_body()
+        parsed = urllib.parse.urlsplit(self.path)
+        journal = self.server.journal
+        if journal is None:
+            self.send_error(404)
+            return
+        snapshot_id = self._snapshot_id_from_path(parsed)
+        if snapshot_id is None or not KEY_PATTERN.match(snapshot_id):
+            self._send_json(400, {'error': 'invalid_snapshot'})
+            return
+
+        outcome, detail = journal.put_snapshot(snapshot_id)
+        if outcome == 'created':
+            self._send_json(201, {'snapshot': snapshot_id, 'items': detail})
+        elif outcome == 'exists':
+            # Re-submitting the same id keeps the original view untouched.
+            self._send_json(200, {
+                'snapshot': snapshot_id,
+                'items': detail,
+                'reused': True,
+            })
+        else:
+            self._send_json(409, {
+                'error': 'snapshot_exists',
+                'snapshot': detail,
+            })
+
+    def do_DELETE(self):
+        self._drain_request_body()
+        parsed = urllib.parse.urlsplit(self.path)
+        journal = self.server.journal
+        if journal is None:
+            self.send_error(404)
+            return
+        snapshot_id = self._snapshot_id_from_path(parsed)
+        if snapshot_id is None or not KEY_PATTERN.match(snapshot_id):
+            self._send_json(400, {'error': 'invalid_snapshot'})
+            return
+
+        if journal.delete_snapshot(snapshot_id):
+            self._send_empty(204)
+        else:
+            self._send_json(404, {
+                'error': 'snapshot_not_found',
+                'snapshot': snapshot_id,
+            })
+
+
+def _maybe_exit_after_commit(key, seq):
+    """Reproduce a lost HTTP response after a durable commit.
+
+    When ``PROBE_EXIT_AFTER_COMMIT=key:seq`` matches the just-committed
+    fresh sampling, exit the process immediately -- the record is already
+    durable, but no HTTP response has been sent.
+    """
+    trigger = os.environ.get(EXIT_TRIGGER_ENV)
+    if not trigger:
+        return
+    trigger_key, separator, trigger_seq = trigger.partition(':')
+    if not separator or trigger_key != key:
+        return
+    if not SEQ_PATTERN.match(trigger_seq):
+        return
+    if int(trigger_seq) == seq:
+        os._exit(1)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('profile', type=Path)
+    parser.add_argument(
+        '--journal', default=None, type=Path,
+        help='directory for the durable probe journal and incident snapshots')
     args = parser.parse_args()
-    with Gateway(args.profile) as server:
+    with Gateway(args.profile, journal_dir=args.journal) as server:
         def on_reload(*_signum):
             server.request_reload()
 
