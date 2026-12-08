@@ -58,6 +58,59 @@ journal only adds the `seq` contract:
 python3 -B gateway.py profile.json --journal ./journal
 ```
 
+## Online journal disk move
+
+Pass both `--journal OLD` and `--journal-spare NEW` (two distinct,
+non-containing local directories; `NEW` is pre-created empty by the
+operator and may live on another filesystem) to move the live journal to the
+spare without interrupting `/probe`, `/snapshots` or `/status`.
+
+- `PUT /journal-moves/<id>` (id follows the probe key pattern; a bad id is
+  `400`) accepts the one move for this `OLD`/`NEW` pair and returns `202`
+  `{"state":"copying"}` while a background worker copies the complete journal
+  baseline (`keys/`, `snapshots/` and the move record) onto `NEW`. Repeating
+  the same id returns `200` with the current state; a different id returns
+  `409 move_conflict`; the same pair is accepted only once, including across
+  restarts.
+- `GET /journal-moves/<id>` returns `200` with `{"state":"copying"}`,
+  `{"state":"prepared"}` (the spare holds a complete durable baseline usable
+  for the switch; inspection continues against `OLD`) or
+  `{"state":"released"}`. An unknown id returns `404`
+  (`move_not_found`).
+- While `prepared`, a short spare outage does not affect the original disk:
+  new seq probes still commit to `OLD`, and snapshot create/delete/re-take
+  keep working. `POST /journal-moves/<id>/release` starts the handover at the
+  removal window. Unknown id -> `404`; still `copying` -> `409
+  move_not_ready`; `prepared` with an unusable spare -> `503
+  spare_unavailable` (the move stays `prepared` and the identical request
+  retries). On a healthy spare the request performs the final reconciled
+  copy (new/changed key records and the current single view; views deleted
+  before the switch are removed on the spare too), persists the released
+  credential `NEW/moves/<id>.json`, repoints the live journal at `NEW` and
+  returns `200 {"state":"released"}` without waiting for in-flight samples;
+  the same process PID and established HTTP connections keep serving.
+- Once `released`, later `GET` and release retries return the same credential
+  idempotently. `OLD` may be removed immediately; all subsequent writes and
+  seq replays go to `NEW`. Restarting with the same
+  `--journal OLD --journal-spare NEW` arguments discovers the released
+  credential on `NEW`, adopts it as the journal and never recreates `OLD`,
+  even if `OLD` reappears with its old data. A move interrupted before
+  release (including a restart while `copying` or `prepared`) is recovered
+  from `OLD/moves/<id>.json` and can be queried and continued with the same
+  id.
+- `JOURNAL_MOVE_EXIT_AFTER_RELEASE=<id>` (test-only) exits the process after
+  the released credential is durable on `NEW` and before the first release
+  HTTP response, reproducing a lost handover reply. Restarting and retrying
+  `POST /journal-moves/<id>/release` returns the credential; an already
+  effective handover never triggers the exit again.
+- Each disk keeps at most one replaced file per key plus the single view and
+  the tiny move record; copy temporary files live in the target directory
+  and are reaped, so both disks stay far below the 24 MiB budget.
+
+```sh
+python3 -B gateway.py profile.json --journal ./journal-old --journal-spare ./journal-spare
+```
+
 ## Station checks and cancellation
 
 The operator can occupy one physical station with a check and cancel it

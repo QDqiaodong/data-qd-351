@@ -33,6 +33,19 @@ response body, and at most one ``empty`` key named by ``?onsite=`` is
 re-read from the entry revision's sampler. The package body is streamed to
 a temporary file inside ``DIR`` so the Python heap stays bounded.
 
+With ``--journal OLD --journal-spare NEW`` the gateway additionally serves
+the online journal-move contract: ``PUT /journal-moves/<id>`` accepts the
+single move for the pair (202 ``copying``), ``GET`` reports
+``copying``/``prepared``/``released``, and ``POST
+/journal-moves/<id>/release`` reconciles the complete journal (keys, sequence
+numbers and the one incident view, with deletions propagated) onto the
+pre-created empty spare, persists a durable released credential on ``NEW``
+and repoints the live journal there without waiting for in-flight samples.
+A restart with the same arguments adopts ``NEW`` through that credential and
+never recreates ``OLD``. ``JOURNAL_MOVE_EXIT_AFTER_RELEASE=<id>`` reproduces
+a lost first release reply by exiting after the credential is durable and
+before the response.
+
 Python 3.11, standard library only.
 """
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -68,6 +81,13 @@ SEQ_PATTERN = re.compile(r'^[0-9]+$')
 JOURNAL_KEY_LIMIT = 4096
 SNAPSHOT_PAGE_LIMIT = 64
 EXIT_TRIGGER_ENV = 'PROBE_EXIT_AFTER_COMMIT'
+
+# Online journal disk move (--journal OLD --journal-spare NEW).
+MOVE_STATE_COPYING = 'copying'
+MOVE_STATE_PREPARED = 'prepared'
+MOVE_STATE_RELEASED = 'released'
+MOVE_EXIT_AFTER_RELEASE_ENV = 'JOURNAL_MOVE_EXIT_AFTER_RELEASE'
+MOVE_RECORD_SUBDIR = 'moves'
 
 # Offline survey package (POST /survey with --survey-tmp DIR).
 SURVEY_MAGIC = b'PSV1'
@@ -883,6 +903,11 @@ class JournalStore:
         self._reserved = set()
         self._committed_count = 0
 
+        # Guards every mutation of the journal directories and the active
+        # root pointer used by an online disk move. RLock so the release
+        # critical section can reconcile and switch the root atomically.
+        self._disk_lock = threading.RLock()
+
         # Guards the single retained snapshot identity/file replacement.
         self._snapshot_lock = threading.Lock()
         self._snapshot_id = None
@@ -971,8 +996,21 @@ class JournalStore:
             return ('lead', flight)
 
     def persist_key_record(self, key, body):
-        """Durably replace the key's latest record with ``body``."""
-        atomic_write_bytes(self.keys_dir / f'{key}.json', body)
+        """Durably replace the key's latest record with ``body``.
+
+        The directory is resolved and the write performed under the disk
+        lock so an online move's final reconciliation either includes this
+        record on the old disk or the write lands on the switched spare.
+        """
+        with self._disk_lock:
+            atomic_write_bytes(self.keys_dir / f'{key}.json', body)
+
+    def switch_root(self, new_root):
+        """Repoint all journal directory operations at the released spare."""
+        with self._disk_lock:
+            self.root = Path(new_root)
+            self.keys_dir = self.root / 'keys'
+            self.snapshots_dir = self.root / 'snapshots'
 
     def finish_attempt(self, key, seq, flight, status, body):
         """Publish the outcome of a leader attempt and release waiters."""
@@ -1023,7 +1061,8 @@ class JournalStore:
 
             document = {'id': snapshot_id, 'items': items}
             body = json.dumps(document, separators=(',', ':')).encode('utf-8')
-            atomic_write_bytes(self.snapshots_dir / f'{snapshot_id}.json', body)
+            with self._disk_lock:
+                atomic_write_bytes(self.snapshots_dir / f'{snapshot_id}.json', body)
             self._snapshot_id = snapshot_id
             return 'created', len(items)
 
@@ -1060,11 +1099,332 @@ class JournalStore:
             path = self._snapshot_path(snapshot_id)
             if not path.is_file():
                 return False
-            path.unlink()
-            _fsync_directory(self.snapshots_dir)
+            with self._disk_lock:
+                path.unlink()
+                _fsync_directory(self.snapshots_dir)
             if self._snapshot_id == snapshot_id:
                 self._snapshot_id = None
             return True
+
+
+# ------------------------------------------------------------- journal move
+class MoveRecord:
+    """The single accepted move for one ``OLD``/``NEW`` directory pair."""
+
+    __slots__ = ('move_id', 'state', 'old_dir', 'new_dir')
+
+    def __init__(self, move_id, state, old_dir, new_dir):
+        self.move_id = move_id
+        self.state = state
+        self.old_dir = Path(old_dir)
+        self.new_dir = Path(new_dir)
+
+
+def find_released_move_credential(spare_dir, old_dir):
+    """Find a durable ``released`` credential on the spare matching the pair.
+
+    The credential is the disk-removal proof: after release the spare carries
+    the complete journal and this record. A restart started with the same
+    ``--journal OLD --journal-spare NEW`` arguments adopts ``NEW`` through it,
+    even when ``OLD`` has been moved away or reappears with stale data.
+    Returns the parsed document or ``None``.
+    """
+    moves_dir = Path(spare_dir) / MOVE_RECORD_SUBDIR
+    if not moves_dir.is_dir():
+        return None
+    expected_old = Path(old_dir).resolve()
+    expected_new = Path(spare_dir).resolve()
+    for path in sorted(moves_dir.glob('*.json')):
+        try:
+            document = json.loads(path.read_bytes().decode('utf-8'))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(document, dict):
+            continue
+        if document.get('state') != MOVE_STATE_RELEASED:
+            continue
+        move_id = document.get('id')
+        if not isinstance(move_id, str) or not KEY_PATTERN.fullmatch(move_id):
+            continue
+        try:
+            recorded_old = Path(str(document.get('old_dir', ''))).resolve()
+            recorded_new = Path(str(document.get('new_dir', ''))).resolve()
+        except OSError:
+            continue
+        if recorded_old == expected_old and recorded_new == expected_new:
+            return document
+    return None
+
+
+class JournalMoveManager:
+    """Owns the one online journal move exposed under ``/journal-moves``.
+
+    Lifecycle::
+
+        PUT <id>  -> 202 copying   (background baseline copy OLD -> NEW)
+        GET <id>  -> 200 prepared (NEW holds a complete durable baseline)
+        POST <id>/release -> 200 released
+
+    During ``copying``/``prepared`` the live journal stays on ``OLD``; probe
+    and snapshot writes never touch the spare, so a short spare outage cannot
+    fail an original-disk commit. Release performs a final reconciled copy
+    (including deletion propagation), persists the released credential on
+    ``NEW`` and only then repoints the shared :class:`JournalStore` at
+    ``NEW``. The record is durable in ``moves/<id>.json`` so the move survives
+    restart and the same id can be queried or retried.
+    """
+
+    def __init__(self, journal, old_dir, new_dir):
+        self.journal = journal
+        self.old_dir = Path(old_dir).resolve()
+        self.new_dir = Path(new_dir).resolve()
+        # Guards self.record and its state read by the HTTP handlers.
+        self._lock = threading.Lock()
+        # Serializes release finalization (and its idempotent retries).
+        self._release_lock = threading.Lock()
+        self._worker_started = False
+        self._stop = threading.Event()
+        self.record = None
+        self._load()
+
+    # ----------------------------------------------------------- persistence
+    def _record_path(self, root, move_id):
+        return Path(root) / MOVE_RECORD_SUBDIR / f'{move_id}.json'
+
+    def _write_state(self, move_id, state, root):
+        """Atomically persist one move state document under ``root/moves``."""
+        path = self._record_path(root, move_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        document = {
+            'id': move_id,
+            'state': state,
+            'old_dir': str(self.old_dir),
+            'new_dir': str(self.new_dir),
+        }
+        data = json.dumps(document, separators=(',', ':')).encode('utf-8')
+        atomic_write_bytes(path, data)
+
+    @staticmethod
+    def _reap_temp_files(directory):
+        directory = Path(directory)
+        if not directory.is_dir():
+            return
+        for stale in directory.glob('.tmp-*'):
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+
+    def _load(self):
+        """Recover the single accepted move from the active journal root.
+
+        At construction the active root is ``OLD`` unless boot already adopted
+        ``NEW`` through a released credential.
+        """
+        moves_dir = self.journal.root / MOVE_RECORD_SUBDIR
+        self._reap_temp_files(moves_dir)
+        if not moves_dir.is_dir():
+            return
+        for path in sorted(moves_dir.glob('*.json')):
+            try:
+                document = json.loads(path.read_bytes().decode('utf-8'))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if not isinstance(document, dict):
+                continue
+            move_id = document.get('id')
+            state = document.get('state')
+            if (not isinstance(move_id, str)
+                    or not KEY_PATTERN.fullmatch(move_id)
+                    or state not in (MOVE_STATE_COPYING,
+                                     MOVE_STATE_PREPARED,
+                                     MOVE_STATE_RELEASED)):
+                continue
+            old_dir = document.get('old_dir') or self.old_dir
+            new_dir = document.get('new_dir') or self.new_dir
+            self.record = MoveRecord(move_id, state, old_dir, new_dir)
+            break
+        if self.record is not None and self.record.state == MOVE_STATE_COPYING:
+            # A restart interrupted the baseline copy; resume it.
+            self._start_copy_worker()
+
+    # ------------------------------------------------------------- mirroring
+    def _mirror_tree(self, src_root, dst_root):
+        """Reconcile ``keys/`` and ``snapshots/`` from ``src`` to ``dst``.
+
+        Files whose bytes already match are left untouched (so a release after
+        a quiet prepared phase is cheap). Source files are copied atomically
+        and durably; destination ``*.json`` files absent from the source are
+        removed so views deleted before the switch cannot resurrect on the
+        spare. The spare root itself must already exist (the operator creates
+        the empty spare); a missing root is an outage, never silently
+        recreated here.
+        """
+        src_root = Path(src_root)
+        dst_root = Path(dst_root)
+        if not dst_root.is_dir():
+            raise FileNotFoundError(f'spare journal directory unavailable: {dst_root}')
+
+        for subdirectory in ('keys', 'snapshots'):
+            src_dir = src_root / subdirectory
+            dst_dir = dst_root / subdirectory
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            self._reap_temp_files(dst_dir)
+
+            source_files = {}
+            if src_dir.is_dir():
+                for source_path in src_dir.glob('*.json'):
+                    if source_path.is_file():
+                        source_files[source_path.name] = source_path
+
+            for name, source_path in source_files.items():
+                target_path = dst_dir / name
+                data = source_path.read_bytes()
+                try:
+                    current = target_path.read_bytes()
+                except OSError:
+                    current = None
+                if current != data:
+                    # atomic_write_bytes puts its temp file inside dst_dir,
+                    # so the replace stays on the spare's own filesystem.
+                    atomic_write_bytes(target_path, data)
+
+            for target_path in dst_dir.glob('*.json'):
+                if target_path.is_file() and target_path.name not in source_files:
+                    target_path.unlink()
+                    _fsync_directory(dst_dir)
+
+    # ------------------------------------------------------------ copy phase
+    def _start_copy_worker(self):
+        with self._lock:
+            if self._worker_started:
+                return
+            self._worker_started = True
+        thread = threading.Thread(
+            target=self._copy_loop, name='journal-move-copy', daemon=True)
+        thread.start()
+
+    def _copy_loop(self):
+        record = self.record
+        move_id = record.move_id
+        while not self._stop.is_set():
+            try:
+                # The live journal is still OLD until release.
+                self._mirror_tree(self.journal.root, self.new_dir)
+                # Persist prepared on the original disk first, then leave a
+                # prepared marker on the spare as well.
+                self._write_state(move_id, MOVE_STATE_PREPARED, self.old_dir)
+                try:
+                    self._write_state(move_id, MOVE_STATE_PREPARED, self.new_dir)
+                except OSError:
+                    # The spare marker is optional; release re-syncs and the
+                    # data baseline itself is already durable.
+                    pass
+                with self._lock:
+                    record.state = MOVE_STATE_PREPARED
+                return
+            except OSError:
+                # Spare briefly offline (or busy): keep the accepted move in
+                # copying and retry without touching the original journal.
+                if self._stop.wait(0.2):
+                    return
+
+    # --------------------------------------------------------------- API
+    def put(self, move_id):
+        """Accept the one move for this pair or report the existing id."""
+        with self._lock:
+            record = self.record
+            if record is not None:
+                if record.move_id == move_id:
+                    return 200, {'state': record.state}
+                return 409, {'error': 'move_conflict'}
+
+            record = MoveRecord(move_id, MOVE_STATE_COPYING,
+                                self.old_dir, self.new_dir)
+            self.record = record
+            # Persist acceptance before answering 202 so a crash still leaves
+            # the id queryable and resumable after restart.
+            self._write_state(move_id, MOVE_STATE_COPYING, self.old_dir)
+
+        self._start_copy_worker()
+        return 202, {'state': MOVE_STATE_COPYING}
+
+    def get(self, move_id):
+        with self._lock:
+            record = self.record
+            if record is None or record.move_id != move_id:
+                return 404, {'error': 'move_not_found'}
+            return 200, {'state': record.state}
+
+    def release(self, move_id):
+        """Hand over to the spare at the operator's removal window."""
+        with self._lock:
+            record = self.record
+            if record is None or record.move_id != move_id:
+                return 404, {'error': 'move_not_found'}
+            if record.state == MOVE_STATE_RELEASED:
+                # An already effective handover is its own credential; retries
+                # must be idempotent and never trigger the exit reproducer.
+                return 200, {'state': MOVE_STATE_RELEASED}
+            if record.state == MOVE_STATE_COPYING:
+                return 409, {'error': 'move_not_ready'}
+
+        with self._release_lock:
+            with self._lock:
+                record = self.record
+                if record is None or record.move_id != move_id:
+                    return 404, {'error': 'move_not_found'}
+                if record.state == MOVE_STATE_RELEASED:
+                    return 200, {'state': MOVE_STATE_RELEASED}
+                if record.state == MOVE_STATE_COPYING:
+                    return 409, {'error': 'move_not_ready'}
+
+            try:
+                self._finalize_release(record)
+            except OSError:
+                # Spare unusable: the original journal is untouched and the
+                # move stays prepared so the identical request can retry.
+                return 503, {'error': 'spare_unavailable'}
+
+            with self._lock:
+                record.state = MOVE_STATE_RELEASED
+            return 200, {'state': MOVE_STATE_RELEASED}
+
+    def _finalize_release(self, record):
+        """Reconcile, persist the spare credential and switch the live root."""
+        journal = self.journal
+
+        # Hold both snapshot identity and the disk mutation lock across the
+        # reconciliation so no probe/snapshot commit lands in between the
+        # copy and the root switch. The critical section only performs small
+        # local file IO; it never waits for a sampler.
+        with journal._snapshot_lock:
+            with journal._disk_lock:
+                self._mirror_tree(journal.root, self.new_dir)
+
+                # The disk-removal credential: once this atomic record is
+                # durable on NEW, a restart with the same arguments adopts
+                # the spare and can continue every key/seq and the view.
+                record.state = MOVE_STATE_RELEASED
+                self._write_state(record.move_id, MOVE_STATE_RELEASED,
+                                  self.new_dir)
+
+                # Reproduce a lost first handover response: the credential is
+                # durable but the HTTP reply has not been sent.
+                if os.environ.get(MOVE_EXIT_AFTER_RELEASE_ENV) == record.move_id:
+                    os._exit(1)
+
+                # Best-effort twin on OLD for operators inspecting the old
+                # path; NEW's credential is the authoritative boot marker.
+                try:
+                    self._write_state(record.move_id, MOVE_STATE_RELEASED,
+                                      self.old_dir)
+                except OSError:
+                    pass
+
+                # From this instant all journal writes (including a probe
+                # whose sampling completes after the switch) go to NEW.
+                journal.switch_root(self.new_dir)
 
 
 # --------------------------------------------------------------- survey core
@@ -1363,12 +1723,32 @@ class Gateway(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, profile_path, journal_dir=None, survey_dir=None):
+    def __init__(self, profile_path, journal_dir=None, survey_dir=None,
+                 journal_spare_dir=None):
         self.profile_path = Path(profile_path)
         initial = parse_profile(read_profile_document(self.profile_path))
         self.state = ActiveState(initial)
         self.checks = CheckManager()
-        self.journal = JournalStore(journal_dir) if journal_dir else None
+
+        # Select the journal root for this process. A released move credential
+        # on the spare makes NEW the active journal even when OLD is absent;
+        # in that case OLD is never created.
+        self.journal = None
+        self.moves = None
+        if journal_dir is not None:
+            active_journal_dir = Path(journal_dir)
+            if journal_spare_dir is not None:
+                credential = find_released_move_credential(
+                    journal_spare_dir, journal_dir)
+                if credential is not None:
+                    active_journal_dir = Path(journal_spare_dir)
+            self.journal = JournalStore(active_journal_dir)
+        if journal_spare_dir is not None:
+            if self.journal is None:
+                raise ValueError('--journal-spare requires --journal')
+            self.moves = JournalMoveManager(
+                self.journal, Path(journal_dir), Path(journal_spare_dir))
+
         self.survey_dir = Path(survey_dir) if survey_dir else None
         if self.survey_dir is not None:
             self.survey_dir.mkdir(parents=True, exist_ok=True)
@@ -1573,6 +1953,14 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_survey_post(parsed)
             return
 
+        release_match = re.fullmatch(
+            r'/journal-moves/([^/]+)/release', parsed.path)
+        if release_match is not None:
+            self._drain_request_body()
+            self._handle_move_release(
+                urllib.parse.unquote(release_match.group(1)))
+            return
+
         # The gateway has no other POST endpoint; keep the connection sane and
         # answer with the existing 501 shape.
         self._drain_request_body()
@@ -1728,6 +2116,11 @@ class Handler(BaseHTTPRequestHandler):
 
         if path.startswith('/snapshots/'):
             self._handle_snapshot_get(parsed)
+            return
+
+        move_match = re.fullmatch(r'/journal-moves/([^/]+)', path)
+        if move_match is not None:
+            self._handle_move_get(urllib.parse.unquote(move_match.group(1)))
             return
 
         match = re.fullmatch(r'/checks/([^/]+)', path)
@@ -1909,6 +2302,44 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._send_json(200, {'items': items})
 
+    # ---------------------------------------------------------- journal moves
+    def _handle_move_put(self, move_id):
+        if not KEY_PATTERN.fullmatch(move_id):
+            self._send_json(400, {'error': 'invalid_move'})
+            return
+        moves = self.server.moves
+        if moves is None:
+            self._send_json(404, {'error': 'move_not_found'})
+            return
+        try:
+            status, payload = moves.put(move_id)
+        except OSError:
+            self._send_json(500, {'error': 'move_error'})
+            return
+        self._send_json(status, payload)
+
+    def _handle_move_get(self, move_id):
+        if not KEY_PATTERN.fullmatch(move_id):
+            self._send_json(400, {'error': 'invalid_move'})
+            return
+        moves = self.server.moves
+        if moves is None:
+            self._send_json(404, {'error': 'move_not_found'})
+            return
+        status, payload = moves.get(move_id)
+        self._send_json(status, payload)
+
+    def _handle_move_release(self, move_id):
+        if not KEY_PATTERN.fullmatch(move_id):
+            self._send_json(400, {'error': 'invalid_move'})
+            return
+        moves = self.server.moves
+        if moves is None:
+            self._send_json(404, {'error': 'move_not_found'})
+            return
+        status, payload = moves.release(move_id)
+        self._send_json(status, payload)
+
     # --------------------------------------------------------------- checks
     @staticmethod
     def _check_put_query(parsed):
@@ -1955,6 +2386,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         parsed = urllib.parse.urlsplit(self.path)
+        move_match = re.fullmatch(r'/journal-moves/([^/]+)', parsed.path)
+        if move_match is not None:
+            self._drain_request_body()
+            self._handle_move_put(urllib.parse.unquote(move_match.group(1)))
+            return
         check_match = re.fullmatch(r'/checks/([^/]+)', parsed.path)
         if check_match is not None:
             self._drain_request_body()
@@ -2038,10 +2474,17 @@ def main():
         '--journal', default=None, type=Path,
         help='directory for the durable probe journal and incident snapshots')
     parser.add_argument(
+        '--journal-spare', default=None, type=Path,
+        help='empty pre-created spare directory for an online journal move; '
+             'enables PUT/GET /journal-moves/<id> and POST .../release')
+    parser.add_argument(
         '--survey-tmp', default=None, type=Path,
         help='directory for offline survey package temporary data (enables POST /survey)')
     args = parser.parse_args()
+    if args.journal_spare is not None and args.journal is None:
+        parser.error('--journal-spare requires --journal')
     with Gateway(args.profile, journal_dir=args.journal,
+                 journal_spare_dir=args.journal_spare,
                  survey_dir=args.survey_tmp) as server:
         def on_reload(*_signum):
             server.request_reload()
