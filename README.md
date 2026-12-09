@@ -147,3 +147,46 @@ A check id and key use the probe key pattern; the id is retained per process.
   connections to a sampler are open while one check and up to two ordinary
   probes are in flight.
 
+## Probe change feed and online export
+
+Pass `--feed-slots N` together with `--journal DIR` (`N` is 1–4096; it cannot
+be combined with `--journal-spare`) to keep a durable feed of probe changes
+inside `DIR/feed`. Enabling it on an existing journal leaves the keys and the
+incident view usable and starts the feed empty; restarting with the same
+arguments resumes it. Plain probes, the incident view and the seq replay
+contract are unchanged.
+
+- Every freshly committed seq success appends
+  `{"position":N,"result":<original 200 JSON>}` to `changes.ndjson`, with
+  positions growing consecutively from 1 in commit order. Same-seq retries,
+  failed samplings and seq-less probes record nothing. The change and the
+  key's replay record are durable together before the first 200 is sent, so a
+  restart recovers both sides (a change whose key record was lost to a crash
+  is re-committed from the feed at startup). `PROBE_EXIT_AFTER_COMMIT`
+  applies to the combined commit.
+- `GET /probe-feed?after=P` returns `200 {"items":[...]}` with up to 64
+  changes strictly after `P`. `PUT /probe-feed/ack?through=P` durably records
+  the archiver's confirmed prefix and returns `200 {"through":N}`; the
+  confirmed position is monotonic, so a stale or repeated ack echoes the
+  current value. Both cursors are required exactly once and must be
+  non-negative decimal integers (`400`); a cursor beyond the last commit is
+  `409 feed_future`; a read cursor below the confirmed prefix is `410
+  feed_acked`. Both positions start at 0.
+- While unacked changes reach `N`, a new seq cannot commit and returns `507
+  feed_full` (a committed seq still replays); contending leaders for the last
+  slot produce at most one new success, and a confirmed prefix frees its
+  slots immediately. Errors carry the code in the JSON `error` field.
+- `GET /probe-feed/export?after=P` (same cursor rules) answers `200` with
+  NDJSON, one change per line. The delivered interval is fixed when the
+  response starts, so later acks and commits neither remove nor extend it.
+  At most one export runs per process (`409 export_busy`); once it ends or
+  the client disconnects another may start. Acks, new commits and `/status`
+  keep working while an export client pauses.
+- All regular files in `DIR` (including temporaries) stay below 96 MiB, and a
+  full export streams from disk in bounded chunks, keeping the gateway's
+  Python heap growth under 1 MiB for the 1536-change load.
+
+```sh
+python3 -B gateway.py profile.json --journal ./journal --feed-slots 1024
+```
+

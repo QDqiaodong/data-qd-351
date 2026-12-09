@@ -1,5 +1,6 @@
 from http.client import HTTPConnection
 import gzip
+import http.client
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,51 @@ import tempfile
 import threading
 import time
 import unittest
+
+
+GATEWAY = str(Path(__file__).with_name('gateway.py'))
+
+
+def _start_gateway(profile, extra_args=(), env_extra=None, readiness=5):
+    """Start the gateway subprocess and return (process, readiness_dict)."""
+    command = [sys.executable, '-B', GATEWAY, str(profile), *extra_args]
+    env = None
+    if env_extra:
+        env = dict(os.environ)
+        env.update(env_extra)
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, text=True,
+                               start_new_session=True, env=env)
+    try:
+        with selectors.DefaultSelector() as events:
+            events.register(process.stdout, selectors.EVENT_READ)
+            assert events.select(readiness), 'gateway readiness timed out'
+            listening = json.loads(process.stdout.readline())
+    except BaseException:
+        process.kill()
+        process.wait()
+        raise
+    return process, listening
+
+
+def _stop_gateway(process, sig=signal.SIGTERM):
+    if process.poll() is None:
+        os.killpg(process.pid, sig)
+        process.wait(timeout=5)
+    if process.stdout is not None:
+        process.stdout.close()
+
+
+def _request(connection, method, path):
+    connection.request(method, path)
+    response = connection.getresponse()
+    return response.status, response.read().decode('utf-8')
+
+
+def _read_stdout_json(process, timeout=10):
+    with selectors.DefaultSelector() as events:
+        events.register(process.stdout, selectors.EVENT_READ)
+        assert events.select(timeout), 'gateway stdout timed out'
+        return json.loads(process.stdout.readline())
 
 
 def run_scenario(trace=False):
@@ -562,6 +608,490 @@ def run_check_limits_scenario():
                     process.wait(timeout=5)
 
 
+def run_feed_scenario():
+    """Change-feed acceptance: restart, online export, ack, crash-commit."""
+    sampler = _ControlledSampler()
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        profile = root / 'profile.json'
+        profile.write_text(json.dumps({
+            'revision': 1,
+            'delay_ms': 0,
+            'sampler_port': sampler.port,
+            'sampler_id': sampler.sampler_id,
+        }))
+        journal = root / 'journal'
+        args = [str(profile), '--journal', str(journal), '--feed-slots', '3']
+
+        # Commit a:1, stop immediately, restart: only position 1 is present
+        # and a:1 replays its original response.
+        process, listening = _start_gateway(profile, args[1:])
+        try:
+            connection = HTTPConnection('127.0.0.1', listening['port'], timeout=5)
+            try:
+                status, body = _request(connection, 'GET', '/probe?key=a&seq=1')
+                assert status == 200, (status, body)
+                first_a = body
+            finally:
+                connection.close()
+        finally:
+            _stop_gateway(process, signal.SIGKILL)
+
+        process, listening = _start_gateway(profile, args[1:])
+        export_connection = None
+        try:
+            connection = HTTPConnection('127.0.0.1', listening['port'], timeout=5)
+            try:
+                status, body = _request(connection, 'GET', '/probe-feed?after=0')
+                assert status == 200, (status, body)
+                items = json.loads(body)['items']
+                assert [item['position'] for item in items] == [1], items
+                assert items[0]['result'] == json.loads(first_a), items
+
+                status, body = _request(connection, 'GET', '/probe?key=a&seq=1')
+                assert status == 200 and body == first_a, (status, body, first_a)
+
+                # Fill the remaining two slots.
+                bodies = {'a': first_a}
+                for key in ('b', 'c'):
+                    status, body = _request(connection, 'GET', f'/probe?key={key}&seq=1')
+                    assert status == 200, (key, status, body)
+                    bodies[key] = body
+
+                # Full: a fresh seq is refused, but a committed one replays.
+                status, body = _request(connection, 'GET', '/probe?key=x&seq=1')
+                assert status == 507 and json.loads(body)['error'] == 'feed_full', body
+                status, body = _request(connection, 'GET', '/probe?key=b&seq=1')
+                assert status == 200 and body == bodies['b'], (status, body)
+
+                # Start the export; leave the body unread on its connection.
+                export_connection = HTTPConnection('127.0.0.1', listening['port'], timeout=5)
+                export_connection.request('GET', '/probe-feed/export?after=0')
+                export_response = export_connection.getresponse()
+                assert export_response.status == 200, export_response.status
+                assert export_response.getheader('Content-Type').startswith(
+                    'application/x-ndjson'), export_response.getheaders()
+
+                # Ack the whole prefix while the export body is still unread.
+                status, body = _request(connection, 'PUT', '/probe-feed/ack?through=3')
+                assert status == 200 and json.loads(body) == {'through': 3}, body
+
+                # The freed slots take three more commits on the same PID.
+                for key in ('d', 'e', 'f'):
+                    status, _ = _request(connection, 'GET', f'/probe?key={key}&seq=1')
+                    assert status == 200, (key, status)
+
+                # Full again: a new seq is refused and the old cursor is gone.
+                status, body = _request(connection, 'GET', '/probe?key=g&seq=1')
+                assert status == 507 and json.loads(body)['error'] == 'feed_full', body
+                status, body = _request(connection, 'GET', '/probe-feed?after=0')
+                assert status == 410 and json.loads(body)['error'] == 'feed_acked', body
+
+                # The first export still delivers exactly the original three.
+                export_body = export_response.read().decode('utf-8')
+                changes = [json.loads(line) for line in export_body.splitlines() if line]
+                assert [item['position'] for item in changes] == [1, 2, 3], changes
+                assert [item['result'] for item in changes] == [
+                    json.loads(bodies['a']), json.loads(bodies['b']),
+                    json.loads(bodies['c'])], changes
+                export_connection.close()
+                export_connection = None
+
+                # Free every slot so the crash-commit below can reserve one.
+                status, body = _request(connection, 'PUT', '/probe-feed/ack?through=6')
+                assert status == 200 and json.loads(body) == {'through': 6}, body
+            finally:
+                connection.close()
+                if export_connection is not None:
+                    export_connection.close()
+        finally:
+            _stop_gateway(process, signal.SIGKILL)
+
+        # A fresh commit loses its first reply right after the durable commit.
+        process, listening = _start_gateway(
+            profile, args[1:], env_extra={'PROBE_EXIT_AFTER_COMMIT': 'g:1'})
+        try:
+            connection = HTTPConnection('127.0.0.1', listening['port'], timeout=5)
+            try:
+                connection.request('GET', '/probe?key=g&seq=1')
+                lost = False
+                try:
+                    connection.getresponse()
+                except (http.client.HTTPException, OSError):
+                    lost = True
+                assert lost, 'the first reply of the g:1 commit should be lost'
+            finally:
+                connection.close()
+            process.wait(timeout=5)
+        finally:
+            _stop_gateway(process, signal.SIGKILL)
+
+        # Restart: the original seq replays and the feed holds that one change,
+        # without touching the sampler for either replay.
+        process, listening = _start_gateway(profile, args[1:])
+        try:
+            connection = HTTPConnection('127.0.0.1', listening['port'], timeout=5)
+            try:
+                sampler_before = len(sampler.messages())
+                status, g_body = _request(connection, 'GET', '/probe?key=g&seq=1')
+                assert status == 200, (status, g_body)
+                status, body = _request(connection, 'GET', '/probe?key=g&seq=1')
+                assert status == 200 and body == g_body, (status, body)
+
+                status, body = _request(connection, 'GET', '/probe-feed?after=6')
+                assert status == 200, (status, body)
+                items = json.loads(body)['items']
+                assert [item['position'] for item in items] == [7], items
+                assert items[0]['result'] == json.loads(g_body), items
+
+                assert len(sampler.messages()) == sampler_before, sampler.messages()
+                print('feed: restart_page=1 export=3 acked=410 full=507 '
+                      'crash_commit_replayed=true sampler_untouched=true', flush=True)
+            finally:
+                connection.close()
+        finally:
+            _stop_gateway(process, signal.SIGKILL)
+    sampler.close()
+
+
+def run_feed_heap_scenario():
+    """1536 changes with 2000-digit revisions; export heap stays under 1 MiB."""
+    sampler = _ControlledSampler()
+    revision = int('7' * 2000)
+    changes = 1536
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        profile = root / 'profile.json'
+        profile.write_text(json.dumps({
+            'revision': revision,
+            'delay_ms': 0,
+            'sampler_port': sampler.port,
+            'sampler_id': sampler.sampler_id,
+        }))
+        journal = root / 'journal'
+        args = [str(profile), '--journal', str(journal), '--feed-slots', '2048']
+        process, listening = _start_gateway(
+            profile, args[1:], env_extra={'FEED_EXPORT_HEAP_TRACE': '1'})
+        export_connection = None
+        try:
+            connection = HTTPConnection('127.0.0.1', listening['port'], timeout=60)
+            try:
+                for seq in range(1, changes + 1):
+                    connection.request('GET', f'/probe?key=load&seq={seq}')
+                    response = connection.getresponse()
+                    assert response.status == 200, (seq, response.status)
+                    response.read()
+
+                # The feed alone stays far below the 96 MiB directory budget.
+                disk_total = sum(path.stat().st_size
+                                 for path in journal.rglob('*') if path.is_file())
+                assert disk_total <= 96 * 1024 * 1024, disk_total
+
+                # Clean export with no other requests: stream and verify all.
+                connection.request('GET', '/probe-feed/export?after=0')
+                response = connection.getresponse()
+                assert response.status == 200, response.status
+                body = response.read().decode('utf-8')
+                lines = [json.loads(line) for line in body.splitlines() if line]
+                assert len(lines) == changes, len(lines)
+                for index, item in enumerate(lines, start=1):
+                    assert item['position'] == index, (index, item['position'])
+                    result = item['result']
+                    assert result['revision'] == revision, index
+                    assert result['key'] == 'load' and result['seq'] == index, index
+                report = _read_stdout_json(process)
+                delta = report['feed_export_heap']['delta']
+                assert delta <= 1024 * 1024, report
+
+                # A paused export client must not block acks, commits, /status
+                # or a second export attempt (which gets export_busy).
+                export_connection = HTTPConnection('127.0.0.1', listening['port'], timeout=60)
+                export_connection.request('GET', '/probe-feed/export?after=0')
+                export_response = export_connection.getresponse()
+                assert export_response.status == 200, export_response.status
+
+                busy = HTTPConnection('127.0.0.1', listening['port'], timeout=5)
+                try:
+                    status, body = _request(busy, 'GET', '/probe-feed/export?after=0')
+                    assert status == 409 and json.loads(body)['error'] == 'export_busy', body
+                finally:
+                    busy.close()
+                status, _ = _request(connection, 'GET', '/status')
+                assert status == 200, status
+                status, body = _request(connection, 'PUT', '/probe-feed/ack?through=1536')
+                assert status == 200 and json.loads(body) == {'through': 1536}, body
+                status, _ = _request(connection, 'GET', '/probe?key=post&seq=1')
+                assert status == 200, status
+
+                paused_body = export_response.read().decode('utf-8')
+                paused = paused_body.splitlines()
+                assert len(paused) == changes, len(paused)
+                assert json.loads(paused[0])['position'] == 1
+                assert json.loads(paused[-1])['position'] == changes
+                export_connection.close()
+                export_connection = None
+                report = _read_stdout_json(process)
+                assert report['feed_export_heap']['delta'] <= 1024 * 1024, report
+
+                disk_total = sum(path.stat().st_size
+                                 for path in journal.rglob('*') if path.is_file())
+                assert disk_total <= 96 * 1024 * 1024, disk_total
+                print('feed heap: changes=%d export_delta=%dB disk=%dB busy=409'
+                      % (changes, delta, disk_total), flush=True)
+            finally:
+                connection.close()
+                if export_connection is not None:
+                    export_connection.close()
+        finally:
+            _stop_gateway(process, signal.SIGKILL)
+    sampler.close()
+
+
+def run_feed_startup_scenario():
+    """Flag validation, feed-disabled 404s, and enabling on a live journal."""
+    sampler = _ControlledSampler()
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        profile = root / 'profile.json'
+        profile.write_text(json.dumps({
+            'revision': 1,
+            'delay_ms': 0,
+            'sampler_port': sampler.port,
+            'sampler_id': sampler.sampler_id,
+        }))
+
+        def expect_failure(extra):
+            command = [sys.executable, '-B', GATEWAY, str(profile), *extra]
+            completed = subprocess.run(command, capture_output=True, timeout=10)
+            assert completed.returncode != 0, (extra, completed.stdout, completed.stderr)
+
+        journal = root / 'journal'
+        expect_failure(['--feed-slots', '0', '--journal', str(journal)])
+        expect_failure(['--feed-slots', '4097', '--journal', str(journal)])
+        expect_failure(['--feed-slots', 'x', '--journal', str(journal)])
+        expect_failure(['--feed-slots', '3'])
+        spare = root / 'spare'
+        spare.mkdir()
+        expect_failure(['--feed-slots', '3', '--journal', str(journal),
+                        '--journal-spare', str(spare)])
+
+        # Without --feed-slots the feed endpoints stay dark.
+        process, listening = _start_gateway(profile, ['--journal', str(journal)])
+        try:
+            connection = HTTPConnection('127.0.0.1', listening['port'], timeout=5)
+            try:
+                status, _ = _request(connection, 'GET', '/probe-feed?after=0')
+                assert status == 404, status
+                status, _ = _request(connection, 'GET', '/probe-feed/export?after=0')
+                assert status == 404, status
+                status, _ = _request(connection, 'PUT', '/probe-feed/ack?through=0')
+                assert status == 404, status
+                # Build some journal history (one committed key + one view).
+                status, first_a = _request(connection, 'GET', '/probe?key=a&seq=1')
+                assert status == 200, (status, first_a)
+                status, _ = _request(connection, 'PUT', '/snapshots/incident')
+                assert status == 201, status
+            finally:
+                connection.close()
+        finally:
+            _stop_gateway(process, signal.SIGKILL)
+
+        # Enabling the feed on the same journal keeps keys and the view; the
+        # change stream itself starts empty.
+        process, listening = _start_gateway(
+            profile, ['--journal', str(journal), '--feed-slots', '3'])
+        try:
+            connection = HTTPConnection('127.0.0.1', listening['port'], timeout=5)
+            try:
+                status, body = _request(connection, 'GET', '/probe?key=a&seq=1')
+                assert status == 200 and body == first_a, (status, body)
+                status, body = _request(connection, 'GET', '/snapshots/incident')
+                assert status == 200 and len(json.loads(body)['items']) == 1, body
+                status, body = _request(connection, 'GET', '/probe-feed?after=0')
+                assert status == 200 and json.loads(body)['items'] == [], body
+                status, body = _request(connection, 'PUT', '/probe-feed/ack?through=0')
+                assert status == 200 and json.loads(body) == {'through': 0}, body
+
+                # Two fresh commits become positions 1 and 2.
+                status, body = _request(connection, 'GET', '/probe?key=b&seq=1')
+                assert status == 200, (status, body)
+                status, body = _request(connection, 'GET', '/probe?key=b&seq=2')
+                assert status == 200, (status, body)
+
+                # A seq-less probe, a same-seq replay and a stale seq are not
+                # changes: the stream still holds exactly positions 1 and 2.
+                status, _ = _request(connection, 'GET', '/probe?key=plain')
+                assert status == 200, status
+                status, _ = _request(connection, 'GET', '/probe?key=b&seq=2')
+                assert status == 200, status
+                status, body = _request(connection, 'GET', '/probe?key=b&seq=1')
+                assert status == 409 and json.loads(body)['error'] == 'stale_seq', body
+                status, body = _request(connection, 'GET', '/probe-feed?after=0')
+                items = json.loads(body)['items']
+                assert [item['position'] for item in items] == [1, 2], items
+
+                # Each cursor is required exactly once, a non-negative decimal.
+                for path in ('/probe-feed', '/probe-feed?after=1&after=2',
+                             '/probe-feed?after=-1', '/probe-feed?after=1.5',
+                             '/probe-feed?after=', '/probe-feed?after=1x'):
+                    status, body = _request(connection, 'GET', path)
+                    assert status == 400 and json.loads(body)['error'] == 'invalid_cursor', (
+                        path, status, body)
+                for path in ('/probe-feed/ack', '/probe-feed/ack?through=1&through=2',
+                             '/probe-feed/ack?through=-1', '/probe-feed/ack?through=x'):
+                    status, body = _request(connection, 'PUT', path)
+                    assert status == 400 and json.loads(body)['error'] == 'invalid_cursor', (
+                        path, status, body)
+
+                # The ack is monotonic and durable; stale/duplicate acks echo it.
+                status, body = _request(connection, 'PUT', '/probe-feed/ack?through=2')
+                assert status == 200 and json.loads(body) == {'through': 2}, body
+                status, body = _request(connection, 'PUT', '/probe-feed/ack?through=2')
+                assert status == 200 and json.loads(body) == {'through': 2}, body
+                status, body = _request(connection, 'PUT', '/probe-feed/ack?through=1')
+                assert status == 200 and json.loads(body) == {'through': 2}, body
+                status, body = _request(connection, 'PUT', '/probe-feed/ack?through=99')
+                assert status == 409 and json.loads(body)['error'] == 'feed_future', body
+
+                # Both readers reject an acked cursor and a future one alike.
+                status, body = _request(connection, 'GET', '/probe-feed?after=0')
+                assert status == 410 and json.loads(body)['error'] == 'feed_acked', body
+                status, body = _request(connection, 'GET', '/probe-feed/export?after=0')
+                assert status == 410 and json.loads(body)['error'] == 'feed_acked', body
+                status, body = _request(connection, 'GET', '/probe-feed/export?after=99')
+                assert status == 409 and json.loads(body)['error'] == 'feed_future', body
+                print('feed startup: flags=rejected disabled=404 enable_preserves=true '
+                      'cursors=validated ack=monotonic', flush=True)
+            finally:
+                connection.close()
+        finally:
+            _stop_gateway(process, signal.SIGKILL)
+    sampler.close()
+
+
+def run_feed_contention_scenario():
+    """The last commit slot goes to one leader; the loser retries after ack."""
+    sampler = _ControlledSampler()
+    hold_a = threading.Event()
+    sampler.hold_sample['a'] = hold_a
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        profile = root / 'profile.json'
+        profile.write_text(json.dumps({
+            'revision': 1,
+            'delay_ms': 0,
+            'sampler_port': sampler.port,
+            'sampler_id': sampler.sampler_id,
+        }))
+        journal = root / 'journal'
+        args = [str(profile), '--journal', str(journal), '--feed-slots', '1']
+        process, listening = _start_gateway(profile, args[1:])
+        try:
+            control = HTTPConnection('127.0.0.1', listening['port'], timeout=5)
+            leader = HTTPConnection('127.0.0.1', listening['port'], timeout=5)
+            try:
+                # a:1 samples with its reply held, so it occupies the single
+                # commit slot while still in flight.
+                outcome = {}
+
+                def run_leader():
+                    outcome['a'] = _request(leader, 'GET', '/probe?key=a&seq=1')
+
+                thread = threading.Thread(target=run_leader, daemon=True)
+                thread.start()
+                deadline = time.monotonic() + 5
+                while not sampler.messages('sample', 'a'):
+                    assert time.monotonic() < deadline, 'sample request not sent'
+                    time.sleep(0.01)
+
+                # The in-flight leader holds the only slot: b:1 is refused.
+                status, body = _request(control, 'GET', '/probe?key=b&seq=1')
+                assert status == 507 and json.loads(body)['error'] == 'feed_full', body
+
+                # Let a:1 finish and commit at position 1; b:1 is still full.
+                hold_a.set()
+                thread.join(timeout=5)
+                assert outcome['a'][0] == 200, outcome
+                status, body = _request(control, 'GET', '/probe?key=b&seq=1')
+                assert status == 507 and json.loads(body)['error'] == 'feed_full', body
+
+                # Once the ack lands, the freed slot is immediately usable.
+                status, body = _request(control, 'PUT', '/probe-feed/ack?through=1')
+                assert status == 200 and json.loads(body) == {'through': 1}, body
+                status, body = _request(control, 'GET', '/probe?key=b&seq=1')
+                assert status == 200, (status, body)
+                status, body = _request(control, 'GET', '/probe-feed?after=1')
+                items = json.loads(body)['items']
+                assert [item['position'] for item in items] == [2], items
+                print('feed contention: last_slot=single loser_retried_after_ack=true',
+                      flush=True)
+            finally:
+                hold_a.set()
+                control.close()
+                leader.close()
+        finally:
+            _stop_gateway(process, signal.SIGKILL)
+    sampler.close()
+
+
+def run_feed_compaction_scenario():
+    """Acked prefixes are trimmed lazily; the log and ack survive restart."""
+    sampler = _ControlledSampler()
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        profile = root / 'profile.json'
+        profile.write_text(json.dumps({
+            'revision': 1,
+            'delay_ms': 0,
+            'sampler_port': sampler.port,
+            'sampler_id': sampler.sampler_id,
+        }))
+        journal = root / 'journal'
+        log_path = journal / 'feed' / 'changes.ndjson'
+        args = [str(profile), '--journal', str(journal), '--feed-slots', '512']
+        process, listening = _start_gateway(profile, args[1:])
+        try:
+            connection = HTTPConnection('127.0.0.1', listening['port'], timeout=30)
+            try:
+                for seq in range(1, 301):
+                    connection.request('GET', f'/probe?key=k&seq={seq}')
+                    response = connection.getresponse()
+                    assert response.status == 200, (seq, response.status)
+                    response.read()
+                before = log_path.stat().st_size
+                assert before > 0
+                status, body = _request(connection, 'PUT', '/probe-feed/ack?through=300')
+                assert status == 200 and json.loads(body) == {'through': 300}, body
+                # The acked prefix was compacted away.
+                compacted = log_path.stat().st_size
+                assert compacted < before, (before, compacted)
+                status, _ = _request(connection, 'GET', '/probe?key=k&seq=301')
+                assert status == 200, status
+            finally:
+                connection.close()
+        finally:
+            _stop_gateway(process, signal.SIGKILL)
+
+        # Restart: the durable ack and the live tail survive.
+        process, listening = _start_gateway(profile, args[1:])
+        try:
+            connection = HTTPConnection('127.0.0.1', listening['port'], timeout=5)
+            try:
+                status, body = _request(connection, 'PUT', '/probe-feed/ack?through=300')
+                assert status == 200 and json.loads(body) == {'through': 300}, body
+                status, body = _request(connection, 'GET', '/probe-feed?after=300')
+                items = json.loads(body)['items']
+                assert [item['position'] for item in items] == [301], items
+                status, body = _request(connection, 'GET', '/probe-feed?after=299')
+                assert status == 410 and json.loads(body)['error'] == 'feed_acked', body
+                print('feed compaction: trimmed=true restart_ack=300 tail=301', flush=True)
+            finally:
+                connection.close()
+        finally:
+            _stop_gateway(process, signal.SIGKILL)
+    sampler.close()
+
+
 class GatewayTests(unittest.TestCase):
     def test_refresh_preserves_http_session(self):
         run_scenario(trace=os.environ.get('TRACE_GATEWAY') == '1')
@@ -574,6 +1104,21 @@ class GatewayTests(unittest.TestCase):
 
     def test_check_limits(self):
         run_check_limits_scenario()
+
+    def test_feed_archive_and_export(self):
+        run_feed_scenario()
+
+    def test_feed_export_heap_budget(self):
+        run_feed_heap_scenario()
+
+    def test_feed_startup_modes(self):
+        run_feed_startup_scenario()
+
+    def test_feed_slot_contention(self):
+        run_feed_contention_scenario()
+
+    def test_feed_compaction(self):
+        run_feed_compaction_scenario()
 
 
 if __name__ == '__main__':

@@ -46,6 +46,21 @@ never recreates ``OLD``. ``JOURNAL_MOVE_EXIT_AFTER_RELEASE=<id>`` reproduces
 a lost first release reply by exiting after the credential is durable and
 before the response.
 
+With ``--feed-slots N`` (requires ``--journal DIR``, incompatible with
+``--journal-spare``) the gateway additionally keeps a durable probe change
+feed inside ``DIR/feed``: every freshly committed seq success appends
+``{"position":N,"result":<original 200 JSON>}`` to ``changes.ndjson`` with
+positions growing consecutively from 1 in commit order, committed durably
+together with the key's replay record. ``GET /probe-feed?after=P`` pages up
+to 64 changes strictly after ``P``; ``PUT /probe-feed/ack?through=P``
+durably records the archiver's confirmed prefix (monotonic, re-acknowledging
+returns the current value). While unacked changes reach N, new seq commits
+fail with ``507 feed_full`` (replays still work); a read cursor below the
+acked prefix is ``410 feed_acked`` and one beyond the last commit is ``409
+feed_future``. ``GET /probe-feed/export?after=P`` streams a fixed snapshot
+of the changes after ``P`` as NDJSON; at most one export runs per process
+(``409 export_busy``) and later acks/commits never change its content.
+
 Python 3.11, standard library only.
 """
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -60,6 +75,7 @@ import struct
 import tempfile
 import threading
 import time
+import tracemalloc
 import urllib.parse
 import uuid
 import zlib
@@ -101,6 +117,22 @@ SURVEY_SEGMENT_FIXED = 1 + 4 + 4
 SURVEY_READ_CHUNK = 64 * 1024
 SURVEY_INFLATE_CHUNK = 64 * 1024
 SURVEY_TEMP_PREFIX = '.survey-'
+
+# Durable probe change feed (--feed-slots N with --journal DIR).
+FEED_SLOTS_MIN = 1
+FEED_SLOTS_MAX = 4096
+FEED_PAGE_LIMIT = 64
+FEED_SUBDIR = 'feed'
+FEED_LOG_NAME = 'changes.ndjson'
+FEED_STATE_NAME = 'state.json'
+FEED_CURSOR_PATTERN = re.compile(r'^[0-9]+$')
+FEED_STREAM_CHUNK = 64 * 1024
+# The acked prefix is trimmed lazily: compaction rewrites the log only once
+# the dead prefix exceeds either threshold, so the directory stays bounded.
+FEED_COMPACT_MIN_DEAD_BYTES = 256 * 1024
+FEED_COMPACT_MIN_DEAD_COUNT = 256
+# Test-only: enable tracemalloc so an export's Python heap delta is visible.
+FEED_HEAP_TRACE_ENV = 'FEED_EXPORT_HEAP_TRACE'
 
 
 class ProfileError(ValueError):
@@ -902,6 +934,9 @@ class JournalStore:
         # Keys whose first (uncommitted) sampling attempt is running.
         self._reserved = set()
         self._committed_count = 0
+        # Optional change feed; set by the gateway when --feed-slots is on.
+        # admit() consults it (journal lock -> feed lock) for slot capacity.
+        self.feed = None
 
         # Guards every mutation of the journal directories and the active
         # root pointer used by an online disk move. RLock so the release
@@ -991,6 +1026,12 @@ class JournalStore:
                     return ('full',)
                 self._reserved.add(key)
 
+            feed = self.feed
+            if feed is not None and not feed.try_reserve():
+                # The unacked change backlog is full; the commit slot is
+                # refused before any sampling attempt is registered.
+                return ('feed_full',)
+
             flight = InFlight()
             state.inflight[seq] = flight
             return ('lead', flight)
@@ -1004,6 +1045,29 @@ class JournalStore:
         """
         with self._disk_lock:
             atomic_write_bytes(self.keys_dir / f'{key}.json', body)
+
+    def restore_key_record(self, key, seq, body):
+        """Re-commit a key record recovered from the change feed at startup.
+
+        A crash can leave a change durably appended to the feed while the
+        matching key file was not yet replaced; the feed entry carries the
+        full response, so the replay record is rebuilt from it here. A key
+        file that already holds this or a newer seq is left untouched.
+        """
+        with self._lock:
+            state = self._keys.get(key)
+            current = state.seq if state is not None else None
+            if current is not None and current >= seq:
+                return
+            with self._disk_lock:
+                atomic_write_bytes(self.keys_dir / f'{key}.json', body)
+            if state is None:
+                state = KeyJournalState(key)
+                self._keys[key] = state
+            if state.seq is None:
+                self._committed_count += 1
+            state.seq = seq
+            state.body = body
 
     def switch_root(self, new_root):
         """Repoint all journal directory operations at the released spare."""
@@ -1105,6 +1169,309 @@ class JournalStore:
             if self._snapshot_id == snapshot_id:
                 self._snapshot_id = None
             return True
+
+
+# --------------------------------------------------------- probe change feed
+class FeedEntry:
+    """The position and byte extent of one committed change in the log."""
+
+    __slots__ = ('position', 'offset', 'length')
+
+    def __init__(self, position, offset, length):
+        self.position = position
+        self.offset = offset
+        self.length = length
+
+
+class FeedStore:
+    """Durable probe change feed living in ``DIR/feed`` (--feed-slots N).
+
+    ``changes.ndjson`` holds one line per freshly committed seq success,
+    ``{"position":N,"result":<original 200 JSON>}``, positions numbered
+    consecutively from 1 in commit order. ``state.json`` persists the
+    archiver's acknowledged prefix (monotonic). A change and its key replay
+    record are durable together before the first 200 is sent, so a restart
+    recovers both sides; any change whose key record was lost to a crash is
+    re-committed from the feed at startup. Unacked changes are bounded by
+    ``slots``: admission reserves a slot, a failed attempt releases it, a
+    committed one converts it. The acked prefix is trimmed lazily so the
+    directory stays far below the disk budget.
+    """
+
+    def __init__(self, journal_root, slots):
+        self.slots = slots
+        self.dir = Path(journal_root) / FEED_SUBDIR
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.log_path = self.dir / FEED_LOG_NAME
+        self.state_path = self.dir / FEED_STATE_NAME
+        # Guards ack, entries, last, in_flight, export_active and the log
+        # file pointer. Sections hold it only for bounded local IO.
+        self._lock = threading.Lock()
+        self.ack = 0
+        self.entries = []
+        self.last = 0
+        self.in_flight = 0
+        self.export_active = False
+        self._file_end = 0
+        self._log_fd = None
+        self._restores = []
+        self._load()
+        with self._lock:
+            self._maybe_compact_locked()
+        self._log_fd = os.open(
+            self.log_path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o644)
+
+    # ------------------------------------------------------------- startup
+    def _reap_temp_files(self):
+        for stale in self.dir.glob('.tmp-*'):
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+
+    def _load(self):
+        self._reap_temp_files()
+        try:
+            document = json.loads(self.state_path.read_bytes().decode('utf-8'))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            document = None
+        if isinstance(document, dict):
+            through = document.get('through')
+            if type(through) is int and not isinstance(through, bool) and through >= 0:
+                self.ack = through
+
+        try:
+            raw = self.log_path.read_bytes()
+        except OSError:
+            raw = b''
+
+        entries = []
+        restores = []
+        offset = 0
+        previous = None
+        for line in raw.splitlines(keepends=True):
+            if not line.endswith(b'\n'):
+                break  # partial tail from a crash mid-append
+            try:
+                record = json.loads(line[:-1].decode('utf-8'))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                break
+            position = record.get('position') if isinstance(record, dict) else None
+            result = record.get('result') if isinstance(record, dict) else None
+            if (type(position) is not int or isinstance(position, bool)
+                    or position < 1 or not isinstance(result, dict)):
+                break
+            if previous is not None and position != previous + 1:
+                break
+            entries.append(FeedEntry(position, offset, len(line)))
+            offset += len(line)
+            previous = position
+            if position > self.ack:
+                key = result.get('key')
+                seq = result.get('seq')
+                if (isinstance(key, str) and KEY_PATTERN.match(key)
+                        and type(seq) is int and not isinstance(seq, bool)):
+                    body = json.dumps(result, separators=(',', ':')).encode('utf-8')
+                    restores.append((key, seq, body))
+
+        if offset < len(raw):
+            # Drop a corrupt or partial tail so later appends stay aligned.
+            try:
+                os.truncate(self.log_path, offset)
+            except OSError:
+                pass
+        self.entries = entries
+        self._file_end = offset
+        self.last = max(entries[-1].position if entries else 0, self.ack)
+        self._restores = restores
+        if entries and entries[0].position > self.ack + 1:
+            # Defensive: the acked prefix must stay a prefix of the log.
+            self.ack = entries[0].position - 1
+
+    def reconcile_into(self, journal):
+        """Re-commit live feed changes whose key record a crash dropped."""
+        restores, self._restores = self._restores, []
+        for key, seq, body in restores:
+            journal.restore_key_record(key, seq, body)
+
+    # ---------------------------------------------------------- admission
+    def try_reserve(self):
+        """Reserve one commit slot; the caller pairs it with commit/abandon."""
+        with self._lock:
+            if (self.last - self.ack) + self.in_flight >= self.slots:
+                return False
+            self.in_flight += 1
+            return True
+
+    def abandon(self):
+        """Release a reservation whose sampling did not commit."""
+        with self._lock:
+            self.in_flight -= 1
+
+    def commit(self, raw_result):
+        """Append the change for a reserved slot and make it durable."""
+        with self._lock:
+            position = self.last + 1
+            line = (b'{"position":' + str(position).encode('ascii')
+                    + b',"result":' + raw_result + b'}\n')
+            offset = self._file_end
+            try:
+                _write_all(self._log_fd, line)
+                os.fsync(self._log_fd)
+            except BaseException:
+                # Roll back a partially written tail so later appends and the
+                # in-memory offsets stay aligned with the file.
+                try:
+                    os.ftruncate(self._log_fd, self._file_end)
+                except OSError:
+                    pass
+                raise
+            self.entries.append(FeedEntry(position, offset, len(line)))
+            self._file_end += len(line)
+            self.last = position
+            self.in_flight -= 1
+
+    # -------------------------------------------------------------- queries
+    def page(self, after):
+        """Return ``(status, payload)`` for the page strictly after ``after``."""
+        with self._lock:
+            if after > self.last:
+                return 409, {'error': 'feed_future'}
+            if after < self.ack:
+                return 410, {'error': 'feed_acked'}
+            items = []
+            for entry in self._slice_locked(after, FEED_PAGE_LIMIT):
+                line = os.pread(self._log_fd, entry.length, entry.offset)
+                items.append(line[:-1] if line.endswith(b'\n') else line)
+            return 200, items
+
+    def acknowledge(self, through):
+        """Persist a monotonic archiver confirmation and trim lazily."""
+        with self._lock:
+            if through > self.last:
+                return 409, {'error': 'feed_future'}
+            if through <= self.ack:
+                return 200, {'through': self.ack}
+            self.ack = through
+            atomic_write_bytes(
+                self.state_path,
+                json.dumps({'through': through}, separators=(',', ':')).encode('utf-8'))
+            self._maybe_compact_locked()
+            return 200, {'through': self.ack}
+
+    def begin_export(self, after):
+        """Fix the export interval and hand out a private read descriptor.
+
+        Returns ``(status, payload)``; on 200 the payload is
+        ``(fd, start_offset, total_bytes)`` covering exactly the changes in
+        ``(after, last]`` as committed right now. Later acks, compactions and
+        commits can neither remove nor extend this interval: the descriptor
+        pins the current file even after a compaction rename.
+        """
+        with self._lock:
+            if self.export_active:
+                return 409, {'error': 'export_busy'}
+            if after > self.last:
+                return 409, {'error': 'feed_future'}
+            if after < self.ack:
+                return 410, {'error': 'feed_acked'}
+            start = self._file_end
+            for entry in self.entries:
+                if entry.position > after:
+                    start = entry.offset
+                    break
+            total = self._file_end - start
+            fd = os.open(self.log_path, os.O_RDONLY)
+            self.export_active = True
+            return 200, (fd, start, total)
+
+    def end_export(self):
+        with self._lock:
+            self.export_active = False
+
+    # --------------------------------------------------------------- intern
+    def _slice_locked(self, after, limit):
+        if not self.entries:
+            return []
+        start = after - self.entries[0].position + 1
+        if start < 0:
+            start = 0
+        return self.entries[start:start + limit]
+
+    def _maybe_compact_locked(self):
+        dead_bytes = 0
+        dead_count = 0
+        for entry in self.entries:
+            if entry.position > self.ack:
+                break
+            dead_bytes += entry.length
+            dead_count += 1
+        if (dead_bytes >= FEED_COMPACT_MIN_DEAD_BYTES
+                or dead_count >= FEED_COMPACT_MIN_DEAD_COUNT):
+            self._compact_locked()
+
+    def _compact_locked(self):
+        """Drop the acked prefix by atomically replacing the log file.
+
+        An in-flight export keeps its own descriptor to the old inode, so
+        trimming never disturbs a running delivery.
+        """
+        live = [entry for entry in self.entries if entry.position > self.ack]
+        if len(live) == len(self.entries):
+            return
+        trim = live[0].offset if live else self._file_end
+        fd, tmp_name = tempfile.mkstemp(prefix='.tmp-', dir=str(self.dir))
+        try:
+            with os.fdopen(fd, 'wb') as handle:
+                with open(self.log_path, 'rb') as source:
+                    source.seek(trim)
+                    remaining = self._file_end - trim
+                    while remaining > 0:
+                        chunk = source.read(min(FEED_STREAM_CHUNK, remaining))
+                        if not chunk:
+                            raise OSError('feed log truncated during compaction')
+                        handle.write(chunk)
+                        remaining -= len(chunk)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, self.log_path)
+            _fsync_directory(self.dir)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        self.entries = [FeedEntry(e.position, e.offset - trim, e.length)
+                        for e in live]
+        self._file_end -= trim
+        if self._log_fd is not None:
+            os.close(self._log_fd)
+            self._log_fd = os.open(
+                self.log_path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o644)
+
+
+def _write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        view = view[written:]
+
+
+def _feed_cursor_value(parsed, name):
+    """Return the single non-negative decimal cursor value, or None if invalid."""
+    pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+    values = [value for key, value in pairs if key == name]
+    if len(values) != 1:
+        return None
+    text = values[0]
+    if not FEED_CURSOR_PATTERN.match(text):
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        # Absurdly long digit runs trip the interpreter's conversion limit.
+        return None
 
 
 # ------------------------------------------------------------- journal move
@@ -1724,7 +2091,11 @@ class Gateway(ThreadingHTTPServer):
     allow_reuse_address = True
 
     def __init__(self, profile_path, journal_dir=None, survey_dir=None,
-                 journal_spare_dir=None):
+                 journal_spare_dir=None, feed_slots=None):
+        if feed_slots is not None and journal_dir is None:
+            raise ValueError('--feed-slots requires --journal')
+        if feed_slots is not None and journal_spare_dir is not None:
+            raise ValueError('--feed-slots cannot be combined with --journal-spare')
         self.profile_path = Path(profile_path)
         initial = parse_profile(read_profile_document(self.profile_path))
         self.state = ActiveState(initial)
@@ -1735,6 +2106,7 @@ class Gateway(ThreadingHTTPServer):
         # in that case OLD is never created.
         self.journal = None
         self.moves = None
+        self.feed = None
         if journal_dir is not None:
             active_journal_dir = Path(journal_dir)
             if journal_spare_dir is not None:
@@ -1743,6 +2115,13 @@ class Gateway(ThreadingHTTPServer):
                 if credential is not None:
                     active_journal_dir = Path(journal_spare_dir)
             self.journal = JournalStore(active_journal_dir)
+            if feed_slots is not None:
+                self.feed = FeedStore(active_journal_dir, feed_slots)
+                # A crash can leave a change durable in the feed while its key
+                # replay record was not yet replaced; restore those records so
+                # both sides of every committed change recover together.
+                self.feed.reconcile_into(self.journal)
+                self.journal.feed = self.feed
         if journal_spare_dir is not None:
             if self.journal is None:
                 raise ValueError('--journal-spare requires --journal')
@@ -1753,6 +2132,9 @@ class Gateway(ThreadingHTTPServer):
         if self.survey_dir is not None:
             self.survey_dir.mkdir(parents=True, exist_ok=True)
             reap_survey_temp_files(self.survey_dir)
+        self.heap_trace = bool(os.environ.get(FEED_HEAP_TRACE_ENV))
+        if self.heap_trace:
+            tracemalloc.start()
         self._status_lock = threading.Lock()
         self.reload_status = 'ready'
         self.reload_revision = None
@@ -2114,6 +2496,14 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_probe_get(parsed)
             return
 
+        if path == '/probe-feed':
+            self._handle_feed_page(parsed)
+            return
+
+        if path == '/probe-feed/export':
+            self._handle_feed_export(parsed)
+            return
+
         if path.startswith('/snapshots/'):
             self._handle_snapshot_get(parsed)
             return
@@ -2211,6 +2601,10 @@ class Handler(BaseHTTPRequestHandler):
             self._send_journal_error(507, 'journal_full', profile)
             return
 
+        if kind == 'feed_full':
+            self._send_journal_error(507, 'feed_full', profile)
+            return
+
         if kind == 'join':
             flight = decision[1]
             if not flight.event.wait(SAMPLE_DEADLINE_SECONDS + 5.0):
@@ -2227,6 +2621,10 @@ class Handler(BaseHTTPRequestHandler):
 
         # This request is the leader for a new key/seq sampling attempt.
         flight = decision[1]
+        feed = server.feed
+        # With the change feed enabled, admit already reserved a commit slot;
+        # exactly one of commit/abandon consumes it below.
+        reserved = feed is not None
         try:
             if not profile.has_sampler:
                 status = 409
@@ -2236,6 +2634,9 @@ class Handler(BaseHTTPRequestHandler):
                     'error': 'sampler_required',
                 }
                 raw = json.dumps(payload, separators=(',', ':')).encode('utf-8')
+                if reserved:
+                    feed.abandon()
+                    reserved = False
                 journal.finish_attempt(key, seq, flight, status, raw)
                 self._send_raw(status, raw)
                 return
@@ -2245,15 +2646,28 @@ class Handler(BaseHTTPRequestHandler):
                 # The success response keeps every original field and adds seq.
                 payload['seq'] = seq
                 raw = json.dumps(payload, separators=(',', ':')).encode('utf-8')
-                # Durable commit must complete before any 200 is sent.
+                # The change record and the replay record commit together,
+                # durably, before any 200 is sent.
+                if reserved:
+                    feed.commit(raw)
+                    reserved = False
                 journal.persist_key_record(key, raw)
                 _maybe_exit_after_commit(key, seq)
             else:
                 raw = json.dumps(payload, separators=(',', ':')).encode('utf-8')
+                if reserved:
+                    feed.abandon()
+                    reserved = False
 
             journal.finish_attempt(key, seq, flight, status, raw)
             self._send_raw(status, raw)
         except Exception:  # noqa: BLE001 - disk/unexpected failure must not hang waiters
+            if reserved:
+                try:
+                    feed.abandon()
+                except Exception:  # noqa: BLE001
+                    pass
+                reserved = False
             raw = json.dumps({
                 'pid': os.getpid(),
                 'revision': profile.revision,
@@ -2266,6 +2680,86 @@ class Handler(BaseHTTPRequestHandler):
                 flight.body = raw
                 flight.event.set()
             self._send_raw(500, raw)
+
+    # ---------------------------------------------------------- change feed
+    def _handle_feed_page(self, parsed):
+        feed = self.server.feed
+        if feed is None:
+            self.send_error(404)
+            return
+        after = _feed_cursor_value(parsed, 'after')
+        if after is None:
+            self._send_json(400, {'error': 'invalid_cursor'})
+            return
+        status, payload = feed.page(after)
+        if status != 200:
+            self._send_json(status, payload)
+            return
+        # Each stored line already is the change object; join them raw.
+        self._send_raw(200, b'{"items":[' + b','.join(payload) + b']}')
+
+    def _handle_feed_ack(self, parsed):
+        feed = self.server.feed
+        if feed is None:
+            self.send_error(404)
+            return
+        through = _feed_cursor_value(parsed, 'through')
+        if through is None:
+            self._send_json(400, {'error': 'invalid_cursor'})
+            return
+        status, payload = feed.acknowledge(through)
+        self._send_json(status, payload)
+
+    def _handle_feed_export(self, parsed):
+        server = self.server
+        feed = server.feed
+        if feed is None:
+            self.send_error(404)
+            return
+        after = _feed_cursor_value(parsed, 'after')
+        if after is None:
+            self._send_json(400, {'error': 'invalid_cursor'})
+            return
+        status, payload = feed.begin_export(after)
+        if status != 200:
+            self._send_json(status, payload)
+            return
+        fd, start, total = payload
+        # The interval is fixed; stream it from the private descriptor in
+        # bounded chunks so the Python heap stays flat regardless of size.
+        trace_heap = server.heap_trace
+        if trace_heap:
+            baseline, _ = tracemalloc.get_traced_memory()
+            tracemalloc.reset_peak()
+        try:
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/x-ndjson; charset=utf-8')
+            self.send_header('Content-Length', str(total))
+            self.end_headers()
+            if self.command != 'HEAD':
+                offset = start
+                remaining = total
+                while remaining > 0:
+                    chunk = os.pread(fd, min(FEED_STREAM_CHUNK, remaining), offset)
+                    if not chunk:
+                        break
+                    offset += len(chunk)
+                    remaining -= len(chunk)
+                    self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            # The archiver went away; the slot frees below so a later export
+            # may start. Nothing is logged for a routine disconnect.
+            self.close_connection = True
+        finally:
+            if trace_heap:
+                _, peak = tracemalloc.get_traced_memory()
+                print(json.dumps({'feed_export_heap': {
+                    'baseline': baseline,
+                    'peak': peak,
+                    'delta': peak - baseline,
+                }}, separators=(',', ':')), flush=True)
+            os.close(fd)
+            feed.end_export()
 
     # ----------------------------------------------------------- snapshots
     def _snapshot_id_from_path(self, parsed):
@@ -2386,6 +2880,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path == '/probe-feed/ack':
+            self._drain_request_body()
+            self._handle_feed_ack(parsed)
+            return
         move_match = re.fullmatch(r'/journal-moves/([^/]+)', parsed.path)
         if move_match is not None:
             self._drain_request_body()
@@ -2480,12 +2978,24 @@ def main():
     parser.add_argument(
         '--survey-tmp', default=None, type=Path,
         help='directory for offline survey package temporary data (enables POST /survey)')
+    parser.add_argument(
+        '--feed-slots', default=None, type=int, metavar='N',
+        help='enable the durable probe change feed with N unacked slots '
+             '(1-4096); requires --journal, incompatible with --journal-spare')
     args = parser.parse_args()
     if args.journal_spare is not None and args.journal is None:
         parser.error('--journal-spare requires --journal')
+    if args.feed_slots is not None:
+        if args.journal is None:
+            parser.error('--feed-slots requires --journal')
+        if args.journal_spare is not None:
+            parser.error('--feed-slots cannot be combined with --journal-spare')
+        if not FEED_SLOTS_MIN <= args.feed_slots <= FEED_SLOTS_MAX:
+            parser.error('--feed-slots must be between 1 and 4096')
     with Gateway(args.profile, journal_dir=args.journal,
                  journal_spare_dir=args.journal_spare,
-                 survey_dir=args.survey_tmp) as server:
+                 survey_dir=args.survey_tmp,
+                 feed_slots=args.feed_slots) as server:
         def on_reload(*_signum):
             server.request_reload()
 
